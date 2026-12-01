@@ -1,0 +1,27 @@
+schema: spec-driven
+
+context: |
+  Magnetar-server is the standalone HTTP/OpenAI-compatible inference server for
+  the Magnetar local AI Runtime (`magnetar-runtime`).
+
+  Architectural boundaries:
+  - Magnetar-server depends on `magnetar-runtime`, `magnetar-loader-*`, and
+    `magnetar-provider-*`.
+  - Magnetar-server owns HTTP transport (`axum` + `tokio`), OpenAI-compatible
+    endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
+    `/v1/models`), SSE streaming, request cancellation, resident model
+    lifecycle/eviction, and admin/ops endpoints (`/health`, `/metrics`,
+    `/api/models/load`, `/api/models/unload`, `/api/system`).
+  - Magnetar-server SHALL NOT bypass `magnetar-runtime` validation, trust
+    verification, or Capability/Provider resolution.
+  - Magnetar-server SHALL NOT own CLI workspace/file/git/agent/tool execution
+    authority (owned by clients such as `Magnetar-cli` and `Magnetar-UI`).
+
+rules:
+  proposal:
+    - State the HTTP/API scope and explicit non-goals.
+    - Respect Magnetar's Runtime/Provider/Component boundaries.
+  specs:
+    - Use normative SHALL, SHOULD, and MAY language with Given/When/Then scenarios.
+  tasks:
+    - Include implementation, integration test, CI, and documentation tasks.
