@@ -1,0 +1,122 @@
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use magnetar_runtime::FirstNativeRuntimeError;
+use serde::Serialize;
+
+/// OpenAI-compatible JSON error envelope.
+#[derive(Debug, Serialize)]
+pub struct OpenAiErrorEnvelope {
+    pub error: OpenAiErrorBody,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpenAiErrorBody {
+    pub message: String,
+    #[serde(rename = "type")]
+    pub error_type: String,
+    pub code: String,
+}
+
+/// Structured HTTP API error returned by `magnetar-server`.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub error_type: &'static str,
+    pub code: String,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn bad_request(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error_type: "invalid_request_error",
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            error_type: "authentication_error",
+            code: "invalid_api_key".into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn not_found(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            error_type: "not_found_error",
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error_type: "conflict_error",
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn service_unavailable(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            error_type: "server_error",
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error_type: "server_error",
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn from_runtime_error(error: FirstNativeRuntimeError) -> Self {
+        let code = error.code().to_string();
+        let message = error.reason().to_string();
+        match error.code() {
+            "model-not-found" => Self::not_found(code, message),
+            "artifact-invalid" => Self::bad_request(code, message),
+            "trust-rejected" => Self {
+                status: StatusCode::FORBIDDEN,
+                error_type: "permission_error",
+                code,
+                message,
+            },
+            "provider-unavailable" | "component-load-failed" | "plan-unavailable" => {
+                Self::service_unavailable(code, message)
+            }
+            "generation-cancelled" => Self {
+                status: StatusCode::REQUEST_TIMEOUT,
+                error_type: "cancelled_error",
+                code,
+                message,
+            },
+            _ => Self::internal(code, message),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = OpenAiErrorEnvelope {
+            error: OpenAiErrorBody {
+                message: self.message,
+                error_type: self.error_type.to_string(),
+                code: self.code,
+            },
+        };
+        (self.status, Json(body)).into_response()
+    }
+}

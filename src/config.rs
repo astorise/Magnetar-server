@@ -1,0 +1,54 @@
+use clap::Parser;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+/// Command-line and environment configuration for `magnetar-server`.
+#[derive(Clone, Debug, Parser)]
+#[command(
+    name = "magnetar-server",
+    version,
+    about = "OpenAI-compatible HTTP server for Magnetar Runtime"
+)]
+pub struct ServerConfig {
+    /// Interface address to bind (defaults to loopback 127.0.0.1 for local security).
+    #[arg(long, env = "MAGNETAR_HOST", default_value = "127.0.0.1")]
+    pub host: IpAddr,
+
+    /// TCP port to listen on.
+    #[arg(long, env = "MAGNETAR_PORT", default_value_t = 11434)]
+    pub port: u16,
+
+    /// Optional bearer token required on /v1/* and /api/* requests.
+    #[arg(long, env = "MAGNETAR_API_KEY")]
+    pub api_key: Option<String>,
+
+    /// Optional directory containing local model artifacts.
+    #[arg(long, env = "MAGNETAR_MODEL_DIR")]
+    pub model_dir: Option<PathBuf>,
+
+    /// Optional default model reference to pre-load at startup (e.g. "qwen-test").
+    #[arg(long, env = "MAGNETAR_DEFAULT_MODEL")]
+    pub default_model: Option<String>,
+
+    /// Comma-separated list of allowed CORS origins (defaults to permissive local development).
+    #[arg(long, env = "MAGNETAR_CORS_ORIGINS")]
+    pub cors_origins: Option<String>,
+
+    /// Optional idle timeout in seconds before unloading unused resident models.
+    #[arg(long, env = "MAGNETAR_IDLE_TIMEOUT_SECS")]
+    pub idle_timeout_secs: Option<u64>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: IpAddr::from([127, 0, 0, 1]),
+            port: 11434,
+            api_key: None,
+            model_dir: None,
+            default_model: None,
+            cors_origins: None,
+            idle_timeout_secs: None,
+        }
+    }
+}

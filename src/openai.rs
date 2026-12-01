@@ -1,0 +1,473 @@
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::error::ApiError;
+use crate::model_manager::ModelManager;
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// --- /v1/models ---
+
+#[derive(Debug, Serialize)]
+pub struct OpenAiModelObject {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub owned_by: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OpenAiModelList {
+    pub object: &'static str,
+    pub data: Vec<OpenAiModelObject>,
+}
+
+pub async fn list_models(State(manager): State<Arc<ModelManager>>) -> Json<OpenAiModelList> {
+    let data = manager
+        .list_models()
+        .into_iter()
+        .map(|m| OpenAiModelObject {
+            id: m.id,
+            object: "model",
+            created: m.loaded_at.unwrap_or(0),
+            owned_by: "magnetar",
+        })
+        .collect();
+    Json(OpenAiModelList {
+        object: "list",
+        data,
+    })
+}
+
+pub async fn get_model(
+    State(manager): State<Arc<ModelManager>>,
+    Path(model_id): Path<String>,
+) -> Result<Json<OpenAiModelObject>, ApiError> {
+    let model = manager.get_model(&model_id).ok_or_else(|| {
+        ApiError::not_found("model_not_found", format!("model '{model_id}' not found"))
+    })?;
+    Ok(Json(OpenAiModelObject {
+        id: model.id,
+        object: "model",
+        created: model.loaded_at.unwrap_or(0),
+        owned_by: "magnetar",
+    }))
+}
+
+// --- /v1/chat/completions ---
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ChatMessagePayload {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChatCompletionRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessagePayload>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageStats {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatCompletionChoice {
+    pub index: usize,
+    pub message: ChatMessagePayload,
+    pub finish_reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatCompletionResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatCompletionChoice>,
+    pub usage: UsageStats,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatDelta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatChunkChoice {
+    index: usize,
+    delta: ChatDelta,
+    finish_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatCompletionChunk {
+    id: String,
+    object: &'static str,
+    created: u64,
+    model: String,
+    choices: Vec<ChatChunkChoice>,
+}
+
+fn format_chat_prompt(messages: &[ChatMessagePayload]) -> String {
+    let mut prompt = String::new();
+    for msg in messages {
+        prompt.push_str(&msg.role);
+        prompt.push_str(": ");
+        prompt.push_str(&msg.content);
+        prompt.push('\n');
+    }
+    prompt
+}
+
+pub async fn chat_completions(
+    State(manager): State<Arc<ModelManager>>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Result<Response, ApiError> {
+    if req.messages.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_messages",
+            "field 'messages' must contain at least one message",
+        ));
+    }
+    let _ = (req.temperature, req.top_p, req.max_tokens);
+    let prompt = format_chat_prompt(&req.messages);
+    let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+    let created = now_unix();
+
+    if req.stream {
+        let mut rx = manager.generate_stream(&req.model, &prompt)?;
+        let model = req.model.clone();
+        let sse_stream = async_stream(completion_id, created, model, move |tx| async move {
+            let mut first = true;
+            while let Some(item) = rx.recv().await {
+                match item {
+                    Ok(token) => {
+                        let chunk = ChatCompletionChunk {
+                            id: tx.id.clone(),
+                            object: "chat.completion.chunk",
+                            created: tx.created,
+                            model: tx.model.clone(),
+                            choices: vec![ChatChunkChoice {
+                                index: 0,
+                                delta: ChatDelta {
+                                    role: if first { Some("assistant") } else { None },
+                                    content: Some(token),
+                                },
+                                finish_reason: None,
+                            }],
+                        };
+                        first = false;
+                        if let Ok(json) = serde_json::to_string(&chunk)
+                            && tx
+                                .events
+                                .send(Ok(Event::default().data(json)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let err_json = serde_json::json!({
+                            "error": {
+                                "message": err.message,
+                                "type": err.error_type,
+                                "code": err.code,
+                            }
+                        });
+                        let _ = tx
+                            .events
+                            .send(Ok(Event::default().data(err_json.to_string())))
+                            .await;
+                        let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
+                        return;
+                    }
+                }
+            }
+            let final_chunk = ChatCompletionChunk {
+                id: tx.id.clone(),
+                object: "chat.completion.chunk",
+                created: tx.created,
+                model: tx.model.clone(),
+                choices: vec![ChatChunkChoice {
+                    index: 0,
+                    delta: ChatDelta {
+                        role: None,
+                        content: None,
+                    },
+                    finish_reason: Some("stop"),
+                }],
+            };
+            if let Ok(json) = serde_json::to_string(&final_chunk) {
+                let _ = tx.events.send(Ok(Event::default().data(json))).await;
+            }
+            let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
+        });
+
+        Ok(Sse::new(sse_stream)
+            .keep_alive(KeepAlive::default())
+            .into_response())
+    } else {
+        let (text, prompt_tokens, completion_tokens) =
+            manager.generate(&req.model, &prompt).await?;
+        let response = ChatCompletionResponse {
+            id: completion_id,
+            object: "chat.completion",
+            created,
+            model: req.model,
+            choices: vec![ChatCompletionChoice {
+                index: 0,
+                message: ChatMessagePayload {
+                    role: "assistant".to_string(),
+                    content: text,
+                },
+                finish_reason: "stop",
+            }],
+            usage: UsageStats {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+            },
+        };
+        Ok(Json(response).into_response())
+    }
+}
+
+// --- /v1/completions ---
+
+#[derive(Debug, Deserialize)]
+pub struct CompletionRequest {
+    pub model: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub stream: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompletionChoice {
+    pub text: String,
+    pub index: usize,
+    pub finish_reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompletionResponse {
+    pub id: String,
+    pub object: &'static str,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<CompletionChoice>,
+    pub usage: UsageStats,
+}
+
+pub async fn completions(
+    State(manager): State<Arc<ModelManager>>,
+    Json(req): Json<CompletionRequest>,
+) -> Result<Response, ApiError> {
+    let completion_id = format!("cmpl-{}", Uuid::new_v4().simple());
+    let created = now_unix();
+
+    if req.stream {
+        let mut rx = manager.generate_stream(&req.model, &req.prompt)?;
+        let model = req.model.clone();
+        let sse_stream = async_stream(completion_id, created, model, move |tx| async move {
+            while let Some(item) = rx.recv().await {
+                match item {
+                    Ok(token) => {
+                        let chunk = serde_json::json!({
+                            "id": tx.id,
+                            "object": "text_completion",
+                            "created": tx.created,
+                            "model": tx.model,
+                            "choices": [{
+                                "text": token,
+                                "index": 0,
+                                "finish_reason": null
+                            }]
+                        });
+                        if tx
+                            .events
+                            .send(Ok(Event::default().data(chunk.to_string())))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let err_json = serde_json::json!({
+                            "error": {
+                                "message": err.message,
+                                "type": err.error_type,
+                                "code": err.code,
+                            }
+                        });
+                        let _ = tx
+                            .events
+                            .send(Ok(Event::default().data(err_json.to_string())))
+                            .await;
+                        break;
+                    }
+                }
+            }
+            let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
+        });
+
+        Ok(Sse::new(sse_stream)
+            .keep_alive(KeepAlive::default())
+            .into_response())
+    } else {
+        let (text, prompt_tokens, completion_tokens) =
+            manager.generate(&req.model, &req.prompt).await?;
+        let response = CompletionResponse {
+            id: completion_id,
+            object: "text_completion",
+            created,
+            model: req.model,
+            choices: vec![CompletionChoice {
+                text,
+                index: 0,
+                finish_reason: "stop",
+            }],
+            usage: UsageStats {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens + completion_tokens,
+            },
+        };
+        Ok(Json(response).into_response())
+    }
+}
+
+// --- /v1/embeddings ---
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    Single(String),
+    Batch(Vec<String>),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EmbeddingRequest {
+    pub model: String,
+    pub input: EmbeddingInput,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingData {
+    pub object: &'static str,
+    pub embedding: Vec<f32>,
+    pub index: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingUsage {
+    pub prompt_tokens: usize,
+    pub total_tokens: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EmbeddingResponse {
+    pub object: &'static str,
+    pub data: Vec<EmbeddingData>,
+    pub model: String,
+    pub usage: EmbeddingUsage,
+}
+
+pub async fn embeddings(
+    State(manager): State<Arc<ModelManager>>,
+    Json(req): Json<EmbeddingRequest>,
+) -> Result<Json<EmbeddingResponse>, ApiError> {
+    let inputs = match req.input {
+        EmbeddingInput::Single(s) => vec![s],
+        EmbeddingInput::Batch(v) => v,
+    };
+    if inputs.is_empty() {
+        return Err(ApiError::bad_request(
+            "empty_input",
+            "field 'input' must not be empty",
+        ));
+    }
+
+    let (vectors, prompt_tokens) = manager.embed(&req.model, &inputs).await?;
+    let data = vectors
+        .into_iter()
+        .enumerate()
+        .map(|(index, embedding)| EmbeddingData {
+            object: "embedding",
+            embedding,
+            index,
+        })
+        .collect();
+
+    Ok(Json(EmbeddingResponse {
+        object: "list",
+        data,
+        model: req.model,
+        usage: EmbeddingUsage {
+            prompt_tokens,
+            total_tokens: prompt_tokens,
+        },
+    }))
+}
+
+struct StreamContext {
+    id: String,
+    created: u64,
+    model: String,
+    events: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+}
+
+fn async_stream<F, Fut>(
+    id: String,
+    created: u64,
+    model: String,
+    producer: F,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>>
+where
+    F: FnOnce(StreamContext) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let ctx = StreamContext {
+        id,
+        created,
+        model,
+        events: tx,
+    };
+    tokio::spawn(producer(ctx));
+    stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+}
