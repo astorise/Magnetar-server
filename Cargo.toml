@@ -11,7 +11,7 @@ publish = false
 axum = { version = "0.8", features = ["json", "macros"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
-magnetar-runtime = { git = "https://github.com/astorise/Magnetar", branch = "main" }
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "aca0b01db2f5c0bb29bcdf4c7897bae5b1f76ace" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
