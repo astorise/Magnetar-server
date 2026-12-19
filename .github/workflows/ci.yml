@@ -24,6 +24,17 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+  deny:
+    name: quality / cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@0614e0a5e6fe0661086946cfd68c8fbcc0b19549 # cargo-deny
+      - name: Check advisories, bans, licenses and sources
+        run: cargo deny --all-features check
+
   test:
     name: quality / test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
