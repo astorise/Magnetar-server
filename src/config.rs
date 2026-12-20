@@ -37,6 +37,25 @@ pub struct ServerConfig {
     /// Optional idle timeout in seconds before unloading unused resident models.
     #[arg(long, env = "MAGNETAR_IDLE_TIMEOUT_SECS")]
     pub idle_timeout_secs: Option<u64>,
+
+    /// Maximum number of concurrent inference requests admitted before the
+    /// server answers 429. Unset means unbounded.
+    #[arg(
+        long,
+        env = "MAGNETAR_MAX_CONCURRENT_REQUESTS",
+        value_parser = parse_positive_usize
+    )]
+    pub max_concurrent_requests: Option<usize>,
+}
+
+fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|err| format!("invalid positive integer '{raw}': {err}"))?;
+    if value == 0 {
+        return Err("must be at least 1".to_string());
+    }
+    Ok(value)
 }
 
 impl Default for ServerConfig {
@@ -49,6 +68,7 @@ impl Default for ServerConfig {
             default_model: None,
             cors_origins: None,
             idle_timeout_secs: None,
+            max_concurrent_requests: None,
         }
     }
 }

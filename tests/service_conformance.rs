@@ -1,10 +1,14 @@
 //! Service-level conformance for the Magnetar Runtime behind the HTTP boundary
-//! (Magnetar A05: `connect-production-cli-and-service`, tasks 2.2 and 2.3).
+//! (Magnetar A05: `connect-production-cli-and-service`, tasks 2.2 and 2.3, and
+//! `qualify-magnetar-runtime-through-service` tasks 2.3-2.5).
 //!
 //! These tests drive the real router against the real first-native Qwen
 //! fixture on the Reference CPU. They do not claim real-checkpoint or GPU
 //! coverage: that stays with the CI GPU job and the qualification campaigns.
 
+use std::time::Duration;
+
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
@@ -32,6 +36,47 @@ fn chat(model: &str, prompt: &str) -> Request<Body> {
             .to_string(),
         ))
         .unwrap()
+}
+
+fn streaming_chat(model: &str, prompt: &str) -> Request<Body> {
+    Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": true
+            })
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+fn session_id_of(response: &axum::response::Response) -> String {
+    response
+        .headers()
+        .get("x-magnetar-session-id")
+        .expect("streaming responses carry the runtime session id header")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Polls `/api/system` until `predicate` holds, returning the last snapshot.
+async fn wait_for_system(app: &Router, predicate: impl Fn(&Value) -> bool, what: &str) -> Value {
+    for _ in 0..1200 {
+        let res = app
+            .clone()
+            .oneshot(Request::get("/api/system").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let system = json_body(res.into_body()).await;
+        if predicate(&system) {
+            return system;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
 }
 
 /// A05 positive case: N concurrent requests on one resident model each get a
@@ -131,5 +176,148 @@ async fn unauthorized_model_references_are_rejected_and_not_loaded() {
     let rendered = status.to_string();
     for needle in ["passwd", "example.com", "Windows"] {
         assert!(!rendered.contains(needle), "{needle} leaked: {rendered}");
+    }
+}
+
+/// Admission bound (qualify task 2.3): with `--max-concurrent-requests 1`, a
+/// second inference request while a stream is in flight is rejected with 429
+/// and an OpenAI error envelope; dropping the stream releases the permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_limit_returns_429_and_releases_permit() {
+    let config = ServerConfig {
+        max_concurrent_requests: Some(1),
+        ..ServerConfig::default()
+    };
+    let app = build_router(ModelManager::new(config));
+
+    // First request: a stream whose body is never consumed stays in flight
+    // and holds the only admission permit.
+    let res = app
+        .clone()
+        .oneshot(streaming_chat("qwen-test", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let in_flight_body = res.into_body();
+
+    // Second request must be refused at the boundary with a 429 envelope.
+    let res = app.clone().oneshot(chat("qwen-test", "hi")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let err = json_body(res.into_body()).await;
+    assert_eq!(err["error"]["type"], "rate_limit_error");
+    assert_eq!(err["error"]["code"], "admission_limit_exceeded");
+    assert!(err["error"]["message"].is_string(), "{err}");
+
+    // Dropping the in-flight stream cancels it and releases the permit.
+    drop(in_flight_body);
+    wait_for_system(
+        &app,
+        |system| system["active_requests"] == 0 && system["cancelled_requests"] == 1,
+        "the dropped stream to be cancelled and accounted",
+    )
+    .await;
+
+    // The permit is available again.
+    let res = app.oneshot(chat("qwen-test", "hi again")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// Cancellation attribution (qualify task 2.4): dropping an SSE stream
+/// mid-generation cancels the very runtime session the stream executed
+/// through, and the in-flight accounting returns to zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_sse_stream_cancels_its_runtime_session() {
+    let app = build_router(ModelManager::new(ServerConfig::default()));
+
+    let res = app
+        .clone()
+        .oneshot(streaming_chat("qwen-test", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let session_id = session_id_of(&res);
+    let mut body = res.into_body();
+
+    // Read one SSE event, then disconnect mid-stream.
+    let frame = body
+        .frame()
+        .await
+        .expect("the stream produces at least one event")
+        .expect("the first frame is not an error");
+    let data = frame.into_data().expect("SSE frames carry data");
+    assert!(
+        data.windows(5).any(|window| window == b"data:"),
+        "expected an SSE data frame"
+    );
+    drop(body);
+
+    let system = wait_for_system(
+        &app,
+        |system| system["active_requests"] == 0 && system["cancelled_requests"] == 1,
+        "the disconnect to cancel the runtime session",
+    )
+    .await;
+    let cancelled = system["cancelled_session_ids"].as_array().unwrap();
+    assert!(
+        cancelled
+            .iter()
+            .any(|id| id.as_str() == Some(session_id.as_str())),
+        "cancelled session ids {cancelled:?} must contain {session_id}"
+    );
+}
+
+/// Per-session attribution (qualify task 2.5): each stream executes through
+/// its own runtime session id, exposed on the response, and each
+/// cancellation is attributed to that same id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_stream_has_its_own_runtime_session_id() {
+    let app = build_router(ModelManager::new(ServerConfig::default()));
+
+    let res_a = app
+        .clone()
+        .oneshot(streaming_chat("qwen-test", "hello a"))
+        .await
+        .unwrap();
+    let res_b = app
+        .clone()
+        .oneshot(streaming_chat("qwen-test", "hello b"))
+        .await
+        .unwrap();
+    assert_eq!(res_a.status(), StatusCode::OK);
+    assert_eq!(res_b.status(), StatusCode::OK);
+    let session_a = session_id_of(&res_a);
+    let session_b = session_id_of(&res_b);
+    assert!(!session_a.is_empty() && !session_b.is_empty());
+    assert_ne!(session_a, session_b, "each stream needs its own session id");
+
+    let mut body_a = res_a.into_body();
+    let mut body_b = res_b.into_body();
+    let _frame_a = body_a
+        .frame()
+        .await
+        .expect("stream A produces an event")
+        .expect("stream A's first frame is not an error");
+    let _frame_b = body_b
+        .frame()
+        .await
+        .expect("stream B produces an event")
+        .expect("stream B's first frame is not an error");
+    drop(body_a);
+    drop(body_b);
+
+    let system = wait_for_system(
+        &app,
+        |system| system["active_requests"] == 0 && system["cancelled_requests"] == 2,
+        "both disconnects to be attributed",
+    )
+    .await;
+    let cancelled = system["cancelled_session_ids"].as_array().unwrap();
+    for session_id in [&session_a, &session_b] {
+        assert!(
+            cancelled
+                .iter()
+                .any(|id| id.as_str() == Some(session_id.as_str())),
+            "cancelled session ids {cancelled:?} must contain {session_id}"
+        );
     }
 }
