@@ -390,3 +390,62 @@ async fn each_stream_has_its_own_runtime_session_id() {
         );
     }
 }
+
+/// Completion is confirmed by the consumer, not the producer: disconnecting
+/// after the final content chunk was delivered but before the terminal
+/// [DONE] event was consumed still cancels the runtime session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnect_before_done_is_consumed_still_cancels() {
+    let app = build_router(ModelManager::new(ServerConfig::default()));
+
+    let res = app
+        .clone()
+        .oneshot(streaming_chat("qwen-test", "hello"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let session_id = session_id_of(&res);
+    let mut body = res.into_body();
+
+    // Consume frames up to and including the final chunk (finish_reason
+    // "stop"), but never poll past it: [DONE] stays undelivered.
+    let mut saw_final_chunk = false;
+    for _ in 0..64 {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let Ok(frame) = frame else {
+            break;
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&data);
+        if text.contains("\"finish_reason\":\"stop\"") {
+            saw_final_chunk = true;
+            break;
+        }
+        if text.contains("[DONE]") {
+            break;
+        }
+    }
+    assert!(
+        saw_final_chunk,
+        "expected the final chunk to be delivered before disconnect"
+    );
+    drop(body);
+
+    let system = wait_for_system(
+        &app,
+        |system| system["active_requests"] == 0 && system["cancelled_requests"] == 1,
+        "the pre-[DONE] disconnect to cancel the runtime session",
+    )
+    .await;
+    let cancelled = system["cancelled_session_ids"].as_array().unwrap();
+    assert!(
+        cancelled
+            .iter()
+            .any(|id| id.as_str() == Some(session_id.as_str())),
+        "cancelled session ids {cancelled:?} must contain {session_id}"
+    );
+}

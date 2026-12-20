@@ -74,7 +74,9 @@ struct ResidentEntry {
 
 /// A streaming generation in flight: the runtime session id it executes
 /// through, the token chunk receiver, and the delivery-confirmation channel.
-/// Dropping `decision` without sending signals client disconnect.
+/// The `decision` sender is held by the HTTP response stream: it is sent
+/// only once the consumer has polled every event (clean completion), and
+/// dropping the body early drops it, signalling client disconnect.
 pub struct GenerationStream {
     pub session_id: String,
     pub rx: mpsc::Receiver<Result<String, ApiError>>,
@@ -370,9 +372,10 @@ impl ModelManager {
 
     /// Executes a generation and streams token chunks over a bounded channel,
     /// inside its own persistent runtime session. The returned
-    /// [`GenerationStream`] carries the runtime session id; dropping its
-    /// `decision` sender without confirming delivery signals client
-    /// disconnect, and the runtime session is then cancelled.
+    /// [`GenerationStream`] carries the runtime session id; its `decision`
+    /// sender is confirmed by the HTTP consumer once every event has been
+    /// polled, and dropping the response body early drops it, which cancels
+    /// the runtime session.
     pub async fn generate_stream(
         self: &Arc<Self>,
         model_id: &str,

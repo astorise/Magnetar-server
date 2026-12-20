@@ -248,17 +248,7 @@ pub async fn chat_completions(
                 {
                     return;
                 }
-                if tx
-                    .events
-                    .send(Ok(Event::default().data("[DONE]")))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                // Delivery confirmed: tell the runtime bridge to close the
-                // session cleanly instead of cancelling it.
-                let _ = tx.decision.send(());
+                let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
             },
         );
 
@@ -385,15 +375,7 @@ pub async fn completions(
                         }
                     }
                 }
-                if tx
-                    .events
-                    .send(Ok(Event::default().data("[DONE]")))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                let _ = tx.decision.send(());
+                let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
             },
         );
 
@@ -511,9 +493,6 @@ struct StreamContext {
     created: u64,
     model: String,
     events: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
-    /// Confirms clean delivery to the runtime bridge; dropping it unread
-    /// signals client disconnect.
-    decision: tokio::sync::oneshot::Sender<()>,
 }
 
 fn async_stream<F, Fut>(
@@ -535,10 +514,22 @@ where
         created,
         model,
         events: tx,
-        decision,
     };
     tokio::spawn(producer(ctx));
-    stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
+    // Completion is confirmed by the consumer, not the producer: the
+    // decision is sent only once the HTTP body has polled the event channel
+    // to its end, meaning every event (including [DONE]) was delivered.
+    // Dropping the body with undelivered events drops the sender instead,
+    // which signals client disconnect to the runtime bridge.
+    stream::unfold((rx, Some(decision)), |(mut rx, mut decision)| async move {
+        match rx.recv().await {
+            Some(item) => Some((item, (rx, decision))),
+            None => {
+                if let Some(tx) = decision.take() {
+                    let _ = tx.send(());
+                }
+                None
+            }
+        }
     })
 }
