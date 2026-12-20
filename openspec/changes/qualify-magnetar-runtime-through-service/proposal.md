@@ -24,5 +24,9 @@ to Magnetar as issues, not as transport code inside Runtime Core.
 - `multiplex-models-and-lora-adapters`: request surface for adapters.
 - `verify-speculative-and-mtp-generation` 2.3: request surface for speculation.
 
-Evidence gates that need real checkpoints, a GPU, or an owner decision stay in
-Magnetar, and are not closed by this change.
+The 183 qualification gates of 27 Magnetar changes (cargo/conformance runs, WIT
+linking, cancellation and memory-pressure cases, real-checkpoint campaigns,
+licenses/SBOM, disable and rollback checks, support-matrix updates) are moved
+here as section 5 of `tasks.md`, unchecked. Magnetar marks them as moved; they
+are carried by this repository and are not verified by moving them. Magnetar-side
+implementation and reconciliation tasks stay in Magnetar.
