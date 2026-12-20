@@ -208,6 +208,23 @@ async fn admission_limit_returns_429_and_releases_permit() {
     assert_eq!(err["error"]["code"], "admission_limit_exceeded");
     assert!(err["error"]["message"].is_string(), "{err}");
 
+    // The bound covers every inference endpoint, embeddings included.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/embeddings")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"model": "qwen-test", "input": "hello"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let err = json_body(res.into_body()).await;
+    assert_eq!(err["error"]["code"], "admission_limit_exceeded");
+
     // Dropping the in-flight stream cancels it and releases the permit.
     drop(in_flight_body);
     wait_for_system(
@@ -218,6 +235,47 @@ async fn admission_limit_returns_429_and_releases_permit() {
     .await;
 
     // The permit is available again.
+    let res = app.oneshot(chat("qwen-test", "hi again")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// A dropped non-streaming handler future must not release its admission
+/// permit or accounting while the blocking worker still runs runtime work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_handler_future_keeps_permit_until_worker_ends() {
+    let config = ServerConfig {
+        max_concurrent_requests: Some(1),
+        ..ServerConfig::default()
+    };
+    let app = build_router(ModelManager::new(config));
+
+    // Fire a non-streaming request as a task, wait until it is admitted and
+    // in flight, then abort it: the handler future is dropped mid-await
+    // while the blocking worker keeps running.
+    let task = tokio::spawn({
+        let app = app.clone();
+        async move { app.oneshot(chat("qwen-test", "hello")).await.unwrap() }
+    });
+    wait_for_system(
+        &app,
+        |system| system["active_requests"] == 1,
+        "the request to be in flight",
+    )
+    .await;
+    task.abort();
+    let _ = task.await;
+
+    // The worker still holds the only permit: a second request is refused.
+    let res = app.clone().oneshot(chat("qwen-test", "hi")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Once the worker actually ends, accounting settles and the permit returns.
+    wait_for_system(
+        &app,
+        |system| system["active_requests"] == 0,
+        "the aborted request's worker to finish",
+    )
+    .await;
     let res = app.oneshot(chat("qwen-test", "hi again")).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 }
@@ -238,16 +296,27 @@ async fn dropping_sse_stream_cancels_its_runtime_session() {
     let session_id = session_id_of(&res);
     let mut body = res.into_body();
 
-    // Read one SSE event, then disconnect mid-stream.
-    let frame = body
-        .frame()
-        .await
-        .expect("the stream produces at least one event")
-        .expect("the first frame is not an error");
-    let data = frame.into_data().expect("SSE frames carry data");
+    // Read SSE frames until the first data event (keep-alive comments can
+    // arrive first on a loaded machine), then disconnect mid-stream.
+    let mut saw_data = false;
+    for _ in 0..32 {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let Ok(frame) = frame else {
+            break;
+        };
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.windows(5).any(|window| window == b"data:") {
+            saw_data = true;
+            break;
+        }
+    }
     assert!(
-        data.windows(5).any(|window| window == b"data:"),
-        "expected an SSE data frame"
+        saw_data,
+        "expected at least one SSE data frame before disconnect"
     );
     drop(body);
 

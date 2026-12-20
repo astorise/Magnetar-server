@@ -329,13 +329,17 @@ impl ModelManager {
     ) -> Result<(String, usize, usize), ApiError> {
         let model_ref = ModelRef::new(model_id)
             .map_err(|err| ApiError::bad_request("invalid_model_ref", err.to_string()))?;
-        let _permit = self.try_acquire_admission()?;
-        let _accounting = self.begin_request(model_ref.as_str());
+        let permit = self.try_acquire_admission()?;
+        let accounting = self.begin_request(model_ref.as_str());
         let prompt_owned = prompt.to_string();
         let prompt_tokens = prompt_owned.split_whitespace().count().max(1);
         let model_key = model_ref.as_str().to_string();
 
         let join = tokio::task::spawn_blocking(move || {
+            // Held inside the worker so a dropped handler future cannot
+            // release admission or accounting while runtime work continues.
+            let _permit = permit;
+            let _accounting = accounting;
             ensure_qwen_component_registered();
             let mut session = FirstNativeChatSession::open(&model_ref)
                 .map_err(ApiError::from_runtime_error)?;
@@ -475,6 +479,7 @@ impl ModelManager {
     ) -> Result<(Vec<Vec<f32>>, usize), ApiError> {
         let model_ref = ModelRef::new(model_id)
             .map_err(|err| ApiError::bad_request("invalid_model_ref", err.to_string()))?;
+        let _permit = self.try_acquire_admission()?;
         let _ = self.load_model(model_ref.as_str())?;
 
         let mut embeddings = Vec::with_capacity(inputs.len());
