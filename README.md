@@ -17,6 +17,7 @@ cargo run --release
 | `--api-key` | `MAGNETAR_API_KEY` | *(none)* | Optional Bearer token for `/v1/*` and `/api/*` |
 | `--default-model` | `MAGNETAR_DEFAULT_MODEL` | *(none)* | Pre-load a model at startup (e.g. `qwen-test`) |
 | `--cors-origins` | `MAGNETAR_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
+| `--max-concurrent-requests` | `MAGNETAR_MAX_CONCURRENT_REQUESTS` | *(unbounded)* | Max concurrent inference requests before `429` (`rate_limit_error` / `admission_limit_exceeded`) |
 
 ### Example Requests
 
@@ -34,6 +35,12 @@ curl -N http://127.0.0.1:11434/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"qwen-test","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
+
+### Sessions, Cancellation & Admission
+
+- Every inference request executes through its own `magnetar-runtime` session. Streaming responses carry that session id in the `x-magnetar-session-id` header, and lifecycle events are logged with it.
+- Dropping a streaming connection mid-generation cancels that runtime session. Cancellations are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`.
+- With `--max-concurrent-requests N`, inference requests beyond `N` in flight are rejected with HTTP `429` and an OpenAI error envelope.
 
 ## Release Artifacts & Docker
 

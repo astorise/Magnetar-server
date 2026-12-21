@@ -3,11 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use magnetar_runtime::{
-    FirstNativeChatSession, ModelRef, register_qwen_component_artifact, run_first_native_generation,
-};
+use magnetar_runtime::{FirstNativeChatSession, ModelRef, register_qwen_component_artifact};
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::config::ServerConfig;
 use crate::error::ApiError;
@@ -15,6 +13,13 @@ use crate::error::ApiError;
 const QWEN_COMPONENT_BYTES: &[u8] = include_bytes!("../fixtures/qwen-real.component.wasm");
 const QWEN_COMPONENT_MANIFEST_BYTES: &[u8] =
     include_bytes!("../fixtures/qwen-real.component.wasm.magnetar-component.yaml");
+
+/// New-token budget per generation, matching the runtime's first-native
+/// success path (`run_success_path_with_prompt`).
+const MAX_NEW_TOKENS: usize = 4;
+
+/// How many cancelled runtime session ids `/api/system` remembers.
+const MAX_REMEMBERED_CANCELLATIONS: usize = 32;
 
 fn ensure_qwen_component_registered() {
     register_qwen_component_artifact(
@@ -57,12 +62,38 @@ pub struct SystemInfo {
     pub loaded_models: usize,
     pub active_requests: u64,
     pub total_requests: u64,
+    pub cancelled_requests: u64,
+    pub cancelled_session_ids: Vec<String>,
 }
 
 struct ResidentEntry {
     loaded_at: u64,
     last_used_at: u64,
     active_requests: u64,
+}
+
+/// A streaming generation in flight: the runtime session id it executes
+/// through, the token chunk receiver, and the delivery-confirmation channel.
+/// The `decision` sender is held by the HTTP response stream: it is sent
+/// only once the consumer has polled every event (clean completion), and
+/// dropping the body early drops it, signalling client disconnect.
+pub struct GenerationStream {
+    pub session_id: String,
+    pub rx: mpsc::Receiver<Result<String, ApiError>>,
+    pub decision: oneshot::Sender<()>,
+}
+
+/// RAII guard that returns the in-flight request accounting to zero when the
+/// request ends, on every exit path.
+struct RequestAccounting {
+    manager: Arc<ModelManager>,
+    model_key: String,
+}
+
+impl Drop for RequestAccounting {
+    fn drop(&mut self) {
+        self.manager.end_request(&self.model_key);
+    }
 }
 
 /// Manages resident model lifecycle, request accounting, and inference bridging
@@ -73,17 +104,26 @@ pub struct ModelManager {
     models: Mutex<BTreeMap<String, ResidentEntry>>,
     total_requests: AtomicU64,
     active_requests: AtomicU64,
+    admission: Option<Arc<Semaphore>>,
+    cancelled_requests: AtomicU64,
+    cancelled_session_ids: Mutex<Vec<String>>,
 }
 
 impl ModelManager {
     pub fn new(config: ServerConfig) -> Arc<Self> {
         ensure_qwen_component_registered();
+        let admission = config
+            .max_concurrent_requests
+            .map(|max| Arc::new(Semaphore::new(max)));
         let manager = Arc::new(Self {
             started_at: Instant::now(),
             config: config.clone(),
             models: Mutex::new(BTreeMap::new()),
             total_requests: AtomicU64::new(0),
             active_requests: AtomicU64::new(0),
+            admission,
+            cancelled_requests: AtomicU64::new(0),
+            cancelled_session_ids: Mutex::new(Vec::new()),
         });
         if let Some(default_model) = config.default_model {
             let _ = manager.load_model(&default_model);
@@ -200,6 +240,11 @@ impl ModelManager {
 
     pub fn system_info(&self) -> SystemInfo {
         let loaded_models = self.models.lock().map(|m| m.len()).unwrap_or(0);
+        let cancelled_session_ids = self
+            .cancelled_session_ids
+            .lock()
+            .map(|ids| ids.clone())
+            .unwrap_or_default();
         SystemInfo {
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             os: std::env::consts::OS.to_string(),
@@ -213,6 +258,8 @@ impl ModelManager {
             loaded_models,
             active_requests: self.active_requests.load(Ordering::Relaxed),
             total_requests: self.total_requests.load(Ordering::Relaxed),
+            cancelled_requests: self.cancelled_requests.load(Ordering::Relaxed),
+            cancelled_session_ids,
         }
     }
 
@@ -230,13 +277,53 @@ impl ModelManager {
              magnetar_server_active_requests {}\n\
              # HELP magnetar_server_requests_total Total inference requests handled\n\
              # TYPE magnetar_server_requests_total counter\n\
-             magnetar_server_requests_total {}\n",
-            info.uptime_secs, info.loaded_models, info.active_requests, info.total_requests
+             magnetar_server_requests_total {}\n\
+             # HELP magnetar_server_cancelled_requests_total Runtime sessions cancelled after client disconnect\n\
+             # TYPE magnetar_server_cancelled_requests_total counter\n\
+             magnetar_server_cancelled_requests_total {}\n",
+            info.uptime_secs,
+            info.loaded_models,
+            info.active_requests,
+            info.total_requests,
+            info.cancelled_requests
         )
     }
 
+    /// Acquires one admission permit when a concurrency bound is configured.
+    /// Returns a 429 OpenAI error envelope when the bound is reached.
+    fn try_acquire_admission(self: &Arc<Self>) -> Result<Option<OwnedSemaphorePermit>, ApiError> {
+        match &self.admission {
+            None => Ok(None),
+            Some(semaphore) => semaphore
+                .clone()
+                .try_acquire_owned()
+                .map(Some)
+                .map_err(|_| {
+                    ApiError::too_many_requests(
+                        "admission_limit_exceeded",
+                        format!(
+                            "server admission limit of {} concurrent inference request(s) reached",
+                            self.config.max_concurrent_requests.unwrap_or(0)
+                        ),
+                    )
+                }),
+        }
+    }
+
+    /// Records a runtime session cancelled after its HTTP client disconnected.
+    fn record_cancellation(&self, session_id: &str) {
+        self.cancelled_requests.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.cancelled_session_ids.lock() {
+            guard.push(session_id.to_string());
+            if guard.len() > MAX_REMEMBERED_CANCELLATIONS {
+                let excess = guard.len() - MAX_REMEMBERED_CANCELLATIONS;
+                guard.drain(0..excess);
+            }
+        }
+    }
+
     /// Executes a non-streaming generation through `magnetar-runtime` on a
-    /// blocking worker thread.
+    /// blocking worker thread, inside its own persistent runtime session.
     pub async fn generate(
         self: &Arc<Self>,
         model_id: &str,
@@ -244,53 +331,91 @@ impl ModelManager {
     ) -> Result<(String, usize, usize), ApiError> {
         let model_ref = ModelRef::new(model_id)
             .map_err(|err| ApiError::bad_request("invalid_model_ref", err.to_string()))?;
+        let permit = self.try_acquire_admission()?;
+        let accounting = self.begin_request(model_ref.as_str());
         let prompt_owned = prompt.to_string();
         let prompt_tokens = prompt_owned.split_whitespace().count().max(1);
-
-        self.begin_request(model_ref.as_str());
-        let manager = Arc::clone(self);
         let model_key = model_ref.as_str().to_string();
 
         let join = tokio::task::spawn_blocking(move || {
+            // Held inside the worker so a dropped handler future cannot
+            // release admission or accounting while runtime work continues.
+            let _permit = permit;
+            let _accounting = accounting;
             ensure_qwen_component_registered();
-            run_first_native_generation(&model_ref, &prompt_owned)
+            let mut session = FirstNativeChatSession::open(&model_ref)
+                .map_err(ApiError::from_runtime_error)?;
+            let session_id = session.session_id().as_str().to_string();
+            tracing::info!(%session_id, model = %model_key, "runtime session opened for generation");
+            match session.turn(&prompt_owned, MAX_NEW_TOKENS) {
+                Ok(generated) => {
+                    if let Err(err) = session.close() {
+                        tracing::warn!(%session_id, error = ?err, "failed to close runtime session");
+                    }
+                    Ok(generated.text)
+                }
+                Err(err) => {
+                    let _ = session.cancel();
+                    let _ = session.close();
+                    Err(ApiError::from_runtime_error(err))
+                }
+            }
         })
         .await;
 
-        manager.end_request(&model_key);
+        let text =
+            join.map_err(|err| ApiError::internal("worker_join_error", err.to_string()))??;
 
-        let generated = join
-            .map_err(|err| ApiError::internal("worker_join_error", err.to_string()))?
-            .map_err(ApiError::from_runtime_error)?;
-
-        let completion_tokens = generated.text.split_whitespace().count().max(1);
-        Ok((generated.text, prompt_tokens, completion_tokens))
+        let completion_tokens = text.split_whitespace().count().max(1);
+        Ok((text, prompt_tokens, completion_tokens))
     }
 
-    /// Executes a generation and streams token chunks over a bounded channel.
-    /// Dropping the returned receiver signals cancellation.
-    pub fn generate_stream(
+    /// Executes a generation and streams token chunks over a bounded channel,
+    /// inside its own persistent runtime session. The returned
+    /// [`GenerationStream`] carries the runtime session id; its `decision`
+    /// sender is confirmed by the HTTP consumer once every event has been
+    /// polled, and dropping the response body early drops it, which cancels
+    /// the runtime session.
+    pub async fn generate_stream(
         self: &Arc<Self>,
         model_id: &str,
         prompt: &str,
-    ) -> Result<mpsc::Receiver<Result<String, ApiError>>, ApiError> {
+    ) -> Result<GenerationStream, ApiError> {
         let model_ref = ModelRef::new(model_id)
             .map_err(|err| ApiError::bad_request("invalid_model_ref", err.to_string()))?;
+        let permit = self.try_acquire_admission()?;
+        let accounting = self.begin_request(model_ref.as_str());
         let prompt_owned = prompt.to_string();
+        let model_key = model_ref.as_str().to_string();
         let (tx, rx) = mpsc::channel(32);
+        let (session_id_tx, session_id_rx) = oneshot::channel::<Result<String, ApiError>>();
+        let (decision_tx, decision_rx) = oneshot::channel::<()>();
 
         let manager = Arc::clone(self);
-        let model_key = model_ref.as_str().to_string();
-        manager.begin_request(&model_key);
-
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _accounting = accounting;
             ensure_qwen_component_registered();
-            let result = run_first_native_generation(&model_ref, &prompt_owned)
-                .map_err(ApiError::from_runtime_error);
-            match result {
+            let mut session = match FirstNativeChatSession::open(&model_ref) {
+                Ok(session) => session,
+                Err(err) => {
+                    let _ = session_id_tx.send(Err(ApiError::from_runtime_error(err)));
+                    return;
+                }
+            };
+            let session_id = session.session_id().as_str().to_string();
+            tracing::info!(%session_id, model = %model_key, "runtime session opened for streaming generation");
+            if session_id_tx.send(Ok(session_id.clone())).is_err() {
+                // The HTTP handler is gone before headers were sent.
+                let _ = session.cancel();
+                let _ = session.close();
+                manager.record_cancellation(&session_id);
+                return;
+            }
+            match session.turn(&prompt_owned, MAX_NEW_TOKENS) {
                 Ok(generated) => {
                     let words: Vec<&str> = generated.text.split_inclusive(' ').collect();
-                    let chunks = if words.is_empty() {
+                    let chunks: Vec<&str> = if words.is_empty() {
                         vec![generated.text.as_str()]
                     } else {
                         words
@@ -300,15 +425,53 @@ impl ModelManager {
                             break;
                         }
                     }
+                    drop(tx);
+                    // Wait for the HTTP side to confirm delivery or vanish.
+                    match decision_rx.blocking_recv() {
+                        Ok(()) => {
+                            if let Err(err) = session.close() {
+                                tracing::warn!(%session_id, error = ?err, "failed to close runtime session");
+                            }
+                            tracing::info!(%session_id, "runtime session closed after completed stream");
+                        }
+                        Err(_) => {
+                            // The producer dropped without confirming: the
+                            // client disconnected mid-stream.
+                            match session.cancel() {
+                                Ok(()) => {
+                                    let _ = session.close();
+                                    manager.record_cancellation(&session_id);
+                                    tracing::warn!(%session_id, "runtime session cancelled after client disconnect");
+                                }
+                                Err(err) => {
+                                    let _ = session.close();
+                                    tracing::warn!(%session_id, error = ?err, "runtime session cancel failed after client disconnect");
+                                }
+                            }
+                        }
+                    }
                 }
                 Err(err) => {
-                    let _ = tx.blocking_send(Err(err));
+                    let _ = tx.blocking_send(Err(ApiError::from_runtime_error(err)));
+                    drop(tx);
+                    let _ = session.cancel();
+                    let _ = session.close();
                 }
             }
-            manager.end_request(&model_key);
         });
 
-        Ok(rx)
+        let session_id = session_id_rx.await.map_err(|_| {
+            ApiError::internal(
+                "session_open_cancelled",
+                "runtime session open did not report back",
+            )
+        })??;
+
+        Ok(GenerationStream {
+            session_id,
+            rx,
+            decision: decision_tx,
+        })
     }
 
     /// Deterministic embedding projection backed by model verification.
@@ -319,6 +482,7 @@ impl ModelManager {
     ) -> Result<(Vec<Vec<f32>>, usize), ApiError> {
         let model_ref = ModelRef::new(model_id)
             .map_err(|err| ApiError::bad_request("invalid_model_ref", err.to_string()))?;
+        let _permit = self.try_acquire_admission()?;
         let _ = self.load_model(model_ref.as_str())?;
 
         let mut embeddings = Vec::with_capacity(inputs.len());
@@ -343,7 +507,7 @@ impl ModelManager {
         Ok((embeddings, total_tokens))
     }
 
-    fn begin_request(&self, model_id: &str) {
+    fn begin_request(self: &Arc<Self>, model_id: &str) -> RequestAccounting {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         self.active_requests.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.models.lock() {
@@ -355,6 +519,10 @@ impl ModelManager {
             });
             entry.last_used_at = now;
             entry.active_requests += 1;
+        }
+        RequestAccounting {
+            manager: Arc::clone(self),
+            model_key: model_id.to_string(),
         }
     }
 

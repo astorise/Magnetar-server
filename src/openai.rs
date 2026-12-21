@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::{Path, State};
+use axum::http::{HeaderName, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
@@ -12,6 +13,9 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::model_manager::ModelManager;
+
+/// Response header carrying the runtime session id a stream executes through.
+const SESSION_ID_HEADER: HeaderName = HeaderName::from_static("x-magnetar-session-id");
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -165,78 +169,102 @@ pub async fn chat_completions(
     let created = now_unix();
 
     if req.stream {
-        let mut rx = manager.generate_stream(&req.model, &prompt)?;
+        let stream = manager.generate_stream(&req.model, &prompt).await?;
+        let session_id = stream.session_id.clone();
+        let mut rx = stream.rx;
         let model = req.model.clone();
-        let sse_stream = async_stream(completion_id, created, model, move |tx| async move {
-            let mut first = true;
-            while let Some(item) = rx.recv().await {
-                match item {
-                    Ok(token) => {
-                        let chunk = ChatCompletionChunk {
-                            id: tx.id.clone(),
-                            object: "chat.completion.chunk",
-                            created: tx.created,
-                            model: tx.model.clone(),
-                            choices: vec![ChatChunkChoice {
-                                index: 0,
-                                delta: ChatDelta {
-                                    role: if first { Some("assistant") } else { None },
-                                    content: Some(token),
-                                },
-                                finish_reason: None,
-                            }],
-                        };
-                        first = false;
-                        if let Ok(json) = serde_json::to_string(&chunk)
-                            && tx
+        let sse_stream = async_stream(
+            completion_id,
+            created,
+            model,
+            stream.decision,
+            move |tx| async move {
+                let mut first = true;
+                while let Some(item) = rx.recv().await {
+                    match item {
+                        Ok(token) => {
+                            let chunk = ChatCompletionChunk {
+                                id: tx.id.clone(),
+                                object: "chat.completion.chunk",
+                                created: tx.created,
+                                model: tx.model.clone(),
+                                choices: vec![ChatChunkChoice {
+                                    index: 0,
+                                    delta: ChatDelta {
+                                        role: if first { Some("assistant") } else { None },
+                                        content: Some(token),
+                                    },
+                                    finish_reason: None,
+                                }],
+                            };
+                            first = false;
+                            if let Ok(json) = serde_json::to_string(&chunk)
+                                && tx
+                                    .events
+                                    .send(Ok(Event::default().data(json)))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let err_json = serde_json::json!({
+                                "error": {
+                                    "message": err.message,
+                                    "type": err.error_type,
+                                    "code": err.code,
+                                }
+                            });
+                            let _ = tx
                                 .events
-                                .send(Ok(Event::default().data(json)))
-                                .await
-                                .is_err()
-                        {
+                                .send(Ok(Event::default().data(err_json.to_string())))
+                                .await;
+                            let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
                             return;
                         }
                     }
-                    Err(err) => {
-                        let err_json = serde_json::json!({
-                            "error": {
-                                "message": err.message,
-                                "type": err.error_type,
-                                "code": err.code,
-                            }
-                        });
-                        let _ = tx
-                            .events
-                            .send(Ok(Event::default().data(err_json.to_string())))
-                            .await;
-                        let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
-                        return;
-                    }
                 }
-            }
-            let final_chunk = ChatCompletionChunk {
-                id: tx.id.clone(),
-                object: "chat.completion.chunk",
-                created: tx.created,
-                model: tx.model.clone(),
-                choices: vec![ChatChunkChoice {
-                    index: 0,
-                    delta: ChatDelta {
-                        role: None,
-                        content: None,
-                    },
-                    finish_reason: Some("stop"),
-                }],
-            };
-            if let Ok(json) = serde_json::to_string(&final_chunk) {
-                let _ = tx.events.send(Ok(Event::default().data(json))).await;
-            }
-            let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
-        });
+                let final_chunk = ChatCompletionChunk {
+                    id: tx.id.clone(),
+                    object: "chat.completion.chunk",
+                    created: tx.created,
+                    model: tx.model.clone(),
+                    choices: vec![ChatChunkChoice {
+                        index: 0,
+                        delta: ChatDelta {
+                            role: None,
+                            content: None,
+                        },
+                        finish_reason: Some("stop"),
+                    }],
+                };
+                if let Ok(json) = serde_json::to_string(&final_chunk)
+                    && tx
+                        .events
+                        .send(Ok(Event::default().data(json)))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
+            },
+        );
 
-        Ok(Sse::new(sse_stream)
+        let mut response = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
-            .into_response())
+            .into_response();
+        response.headers_mut().insert(
+            SESSION_ID_HEADER,
+            HeaderValue::from_str(&session_id).map_err(|_| {
+                ApiError::internal(
+                    "invalid_session_id",
+                    "runtime session id is not a valid header value",
+                )
+            })?,
+        );
+        Ok(response)
     } else {
         let (text, prompt_tokens, completion_tokens) =
             manager.generate(&req.model, &prompt).await?;
@@ -298,54 +326,72 @@ pub async fn completions(
     let created = now_unix();
 
     if req.stream {
-        let mut rx = manager.generate_stream(&req.model, &req.prompt)?;
+        let stream = manager.generate_stream(&req.model, &req.prompt).await?;
+        let session_id = stream.session_id.clone();
+        let mut rx = stream.rx;
         let model = req.model.clone();
-        let sse_stream = async_stream(completion_id, created, model, move |tx| async move {
-            while let Some(item) = rx.recv().await {
-                match item {
-                    Ok(token) => {
-                        let chunk = serde_json::json!({
-                            "id": tx.id,
-                            "object": "text_completion",
-                            "created": tx.created,
-                            "model": tx.model,
-                            "choices": [{
-                                "text": token,
-                                "index": 0,
-                                "finish_reason": null
-                            }]
-                        });
-                        if tx
-                            .events
-                            .send(Ok(Event::default().data(chunk.to_string())))
-                            .await
-                            .is_err()
-                        {
-                            return;
+        let sse_stream = async_stream(
+            completion_id,
+            created,
+            model,
+            stream.decision,
+            move |tx| async move {
+                while let Some(item) = rx.recv().await {
+                    match item {
+                        Ok(token) => {
+                            let chunk = serde_json::json!({
+                                "id": tx.id,
+                                "object": "text_completion",
+                                "created": tx.created,
+                                "model": tx.model,
+                                "choices": [{
+                                    "text": token,
+                                    "index": 0,
+                                    "finish_reason": null
+                                }]
+                            });
+                            if tx
+                                .events
+                                .send(Ok(Event::default().data(chunk.to_string())))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let err_json = serde_json::json!({
+                                "error": {
+                                    "message": err.message,
+                                    "type": err.error_type,
+                                    "code": err.code,
+                                }
+                            });
+                            let _ = tx
+                                .events
+                                .send(Ok(Event::default().data(err_json.to_string())))
+                                .await;
+                            break;
                         }
                     }
-                    Err(err) => {
-                        let err_json = serde_json::json!({
-                            "error": {
-                                "message": err.message,
-                                "type": err.error_type,
-                                "code": err.code,
-                            }
-                        });
-                        let _ = tx
-                            .events
-                            .send(Ok(Event::default().data(err_json.to_string())))
-                            .await;
-                        break;
-                    }
                 }
-            }
-            let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
-        });
+                let _ = tx.events.send(Ok(Event::default().data("[DONE]"))).await;
+            },
+        );
 
-        Ok(Sse::new(sse_stream)
+        let mut response = Sse::new(sse_stream)
             .keep_alive(KeepAlive::default())
-            .into_response())
+            .into_response();
+        response.headers_mut().insert(
+            SESSION_ID_HEADER,
+            HeaderValue::from_str(&session_id).map_err(|_| {
+                ApiError::internal(
+                    "invalid_session_id",
+                    "runtime session id is not a valid header value",
+                )
+            })?,
+        );
+        Ok(response)
     } else {
         let (text, prompt_tokens, completion_tokens) =
             manager.generate(&req.model, &req.prompt).await?;
@@ -453,13 +499,16 @@ fn async_stream<F, Fut>(
     id: String,
     created: u64,
     model: String,
+    decision: tokio::sync::oneshot::Sender<()>,
     producer: F,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>>
 where
     F: FnOnce(StreamContext) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    // Capacity 1: the producer stays at most one event ahead of the HTTP
+    // consumer, so a dropped connection is detected on the next send.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
     let ctx = StreamContext {
         id,
         created,
@@ -467,7 +516,20 @@ where
         events: tx,
     };
     tokio::spawn(producer(ctx));
-    stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
+    // Completion is confirmed by the consumer, not the producer: the
+    // decision is sent only once the HTTP body has polled the event channel
+    // to its end, meaning every event (including [DONE]) was delivered.
+    // Dropping the body with undelivered events drops the sender instead,
+    // which signals client disconnect to the runtime bridge.
+    stream::unfold((rx, Some(decision)), |(mut rx, mut decision)| async move {
+        match rx.recv().await {
+            Some(item) => Some((item, (rx, decision))),
+            None => {
+                if let Some(tx) = decision.take() {
+                    let _ = tx.send(());
+                }
+                None
+            }
+        }
     })
 }
