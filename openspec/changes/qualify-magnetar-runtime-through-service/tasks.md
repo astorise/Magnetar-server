@@ -1,5 +1,6 @@
 ## 1. Runtime pin and baseline
 - [x] 1.1 Pin `magnetar-runtime` to Magnetar `main` (`af04399d`); `cargo test --workspace` passes (5 existing HTTP tests).
+- Pin log: `af04399d` → `6bb1202` (renovate PR #20) → `529d7548` (this change; Magnetar `main` at PR #426, includes the PR #423 OpenSpec archiving of `attribute-redacted-inference-costs` and `operate-paged-kv-storage` and the PR #425 runtime refactor). `cargo check --locked --all-targets` and the full test suite pass on `529d7548`.
 
 ## 2. A05 conformance through the service (Magnetar `connect-production-cli-and-service`)
 - [x] 2.1 Positive: N=4 concurrent chat requests on one resident model each return a complete, distinct completion, and `active_requests` settles to 0 (`tests/service_conformance.rs`). Reference CPU and the Qwen fixture only.
@@ -24,7 +25,8 @@ Each item below depends on Magnetar tasks that must be ticked on Magnetar `main`
 
 ## 4. Qualification (needs hardware or an owner decision, tracked for Magnetar)
 - [ ] 4.1 Run the service against a real checkpoint on the CI GPU runner and record tail latency, total memory and downstream quality (Magnetar `*` 4.4/6.4 campaigns).
-- [ ] 4.2 Windows, macOS and ARM runs of the conformance tests (CI matrix exists; confirm the new tests run in it).
+- [x] 4.2 Windows and macOS runs of the conformance tests: confirmed in the CI matrix — run 50739400055 on merge commit `a649983` ran `cargo test --locked --all-targets --all-features` (which includes `tests/service_conformance.rs`) green on `ubuntu-latest`, `windows-latest` and `macos-latest`.
+- [ ] 4.2b ARM runs of the conformance tests: no ARM runner exists in the CI matrix; needs an owner decision or a self-hosted ARM runner.
 - [ ] 4.3 SBOM, licenses and provenance for the release binaries and the Docker image.
 
 ## 5. Gates moved from Magnetar (carried here, not closed)
@@ -39,6 +41,17 @@ Magnetar issue instead.
 
 ### 5.1 `attribute-redacted-inference-costs`
 Depends on (Magnetar `attribute-redacted-inference-costs`, open at the time of the move): `1.1` Reconcile A06, D01 with the existing contracts linked in proposal.md and record the exact; `1.2` Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeri; `1.3` Prefer current WIT; if new portable operators/state/results are needed, design a versioned
+
+Update 2026-12-21: the source change is archived on Magnetar `main`
+(`openspec/changes/archive/2026-12-20-attribute-redacted-inference-costs`, PR #423) with
+`1.1`-`1.3` ticked; the list above was re-checked against the archived `tasks.md` and is
+still accurate. Implemented there: A06 phase attribution (`magnetar-runtime/src/phase_attribution.rs`,
+opt-in via `ProductionLoadedModel::enable_phase_attribution`, disabled by default; unit and
+feature-gated integration tests exist but were not executed at archive time) and D01
+(`tools/cache-policy-sim`); no WIT change. The pin bump to `529d7548` in this change includes
+the ticking commits, so the gates below are startable; each still needs its own evidence
+(Magnetar-workspace runs on Windows/macOS, the `arc-gpu-magnetar` hardware campaigns, owner
+decisions) before it can be ticked — none is ticked by the pin bump alone.
 
 - [ ] 5.1.1 [attribute-redacted-inference-costs 4.1] Run affected cargo fmt/check/clippy/tests and conformance in both relevant workspaces and affected extension repositories; keep baseline F32 tests passing.
 - [ ] 5.1.2 [attribute-redacted-inference-costs 4.2] Validate any changed WIT and old/new linking, OpenSpec deltas and native/wasm boundaries; test Linux, Windows/macOS and ARM where applicable, with explicit hardware skips.
@@ -204,6 +217,17 @@ Depends on (Magnetar `operate-budgeted-weight-residency`, open at the time of th
 
 ### 5.16 `operate-paged-kv-storage`
 Depends on (Magnetar `operate-paged-kv-storage`, open at the time of the move): `1.2` Confirm upstream exit-gate dependencies, hardware access, checkpoint authorization, numeri
+
+Update 2026-12-21: the source change is archived on Magnetar `main`
+(`openspec/changes/archive/2026-12-20-operate-paged-kv-storage`, PR #423) with `1.2` ticked;
+the list above was re-checked against the archived `tasks.md` and is still accurate.
+Implemented there: D06 paged KV pool (`KvPagePool` ledger mode behind `KvCacheManager`,
+16-token pages, no WIT surface, no Provider page operations). The archived `tasks.md` records
+per-gate residuals that stay open here: 5.16.1 second-workspace conformance, 5.16.2
+Windows/macOS/ARM runs + OpenSpec delta validation + explicit hardware-skip record, 5.16.3
+mid-write fault injection and production-held read fences (no production path opens fences
+yet). The pin bump to `529d7548` in this change includes the ticking commits, so the gates
+below are startable; each still needs its own evidence before it can be ticked.
 
 - [ ] 5.16.1 [operate-paged-kv-storage 3.1] Run affected cargo fmt/check/clippy/tests and conformance in both relevant workspaces and affected extension repositories; keep baseline F32 tests passing.
 - [ ] 5.16.2 [operate-paged-kv-storage 3.2] Validate any changed WIT and old/new linking, OpenSpec deltas and native/wasm boundaries; test Linux, Windows/macOS and ARM where applicable, with explicit hardware skips.
