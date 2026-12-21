@@ -2,6 +2,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use magnetar_runtime::FirstNativeRuntimeError;
+use magnetar_runtime::output_constraints::OutputConstraintError;
 use serde::Serialize;
 
 /// OpenAI-compatible JSON error envelope.
@@ -89,6 +90,18 @@ impl ApiError {
             code: code.into(),
             message: message.into(),
         }
+    }
+
+    /// A request whose output constraint the Runtime cannot compile: an
+    /// unsupported grammar feature is `unsupported_output_constraint`, any
+    /// other malformed or over-budget grammar is `invalid_output_constraint`.
+    /// Both are client errors (400), never an unconstrained fallback.
+    pub fn from_constraint_error(error: OutputConstraintError) -> Self {
+        let code = match &error {
+            OutputConstraintError::Unsupported { .. } => "unsupported_output_constraint",
+            _ => "invalid_output_constraint",
+        };
+        Self::bad_request(code, error.to_string())
     }
 
     pub fn from_runtime_error(error: FirstNativeRuntimeError) -> Self {

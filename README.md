@@ -42,6 +42,26 @@ curl -N http://127.0.0.1:11434/v1/chat/completions \
 - Dropping a streaming connection mid-generation cancels that runtime session. Cancellations are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`.
 - With `--max-concurrent-requests N`, inference requests beyond `N` in flight are rejected with HTTP `429` and an OpenAI error envelope.
 
+### Output constraints
+
+`POST /v1/chat/completions` accepts an OpenAI `response_format` (`{"type":"text"}` or `{"type":"json_schema","json_schema":{"schema":{...}}}`) and a `regex` extension. Both map to the `magnetar-runtime` precompiled output constraint: every generated token must keep the output on the grammar. Without either field the output is unchanged.
+
+```bash
+# Regex: the whole completion must match [a-z]{4}
+curl http://127.0.0.1:11434/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen-test","messages":[{"role":"user","content":"Hello!"}],"regex":"[a-z]{4}"}'
+
+# JSON Schema (enum over literal values)
+curl http://127.0.0.1:11434/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen-test","messages":[{"role":"user","content":"Hello!"}],"response_format":{"type":"json_schema","json_schema":{"schema":{"enum":[1,2]}}}}'
+```
+
+- Regex supports literals, `[...]` classes with ranges and `\d \w \s`, alternation, groups, `?`, `*`, `+` and `{m,n}`. JSON Schema supports `object`, `string`, `integer`, `number`, `boolean`, `null`, `array` (single `items`), and `enum`/`const`. Anything else (for example `.` or a schema `pattern`) returns `400` with code `unsupported_output_constraint`; a malformed grammar returns `400` with `invalid_output_constraint`. A constrained request never falls back to unconstrained output.
+- `response_format` types other than `text` and `json_schema`, and setting both `response_format` and `regex`, return `400`.
+- Limitation: the Qwen fixture generates at most 4 new tokens per turn, and the server does not check that the output reached an accepting state. A grammar that cannot complete within that budget returns the prefix produced, with `finish_reason: "stop"`.
+
 ## Release Artifacts & Docker
 
 Tagging a release (`git tag v0.1.0 && git push origin v0.1.0`) builds and publishes:
