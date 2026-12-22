@@ -8,6 +8,7 @@ use axum::http::{HeaderName, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
+use magnetar_runtime::output_constraints::OutputConstraint;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -92,6 +93,84 @@ pub struct ChatCompletionRequest {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<usize>,
+    /// OpenAI `response_format`: `{"type":"text"}` (default) or
+    /// `{"type":"json_schema","json_schema":{"schema":{...}}}`.
+    #[serde(default)]
+    pub response_format: Option<ResponseFormat>,
+    /// Server extension: a regex (supported subset) the whole output must
+    /// match. Mutually exclusive with a `json_schema` response format.
+    #[serde(default)]
+    pub regex: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResponseFormat {
+    #[serde(rename = "type")]
+    pub format_type: String,
+    #[serde(default)]
+    pub json_schema: Option<JsonSchemaFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct JsonSchemaFormat {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub schema: Option<serde_json::Value>,
+    #[serde(default)]
+    pub strict: Option<bool>,
+}
+
+/// The output constraint a chat request asks for, if any. `text` and an absent
+/// `response_format` with no `regex` are unconstrained. Any other format, or a
+/// malformed field, is a 400 before generation starts.
+fn requested_output_constraint(
+    req: &ChatCompletionRequest,
+) -> Result<Option<OutputConstraint>, ApiError> {
+    let from_format = match &req.response_format {
+        None => None,
+        Some(format) => match format.format_type.as_str() {
+            "text" => None,
+            "json_schema" => {
+                let schema = format
+                    .json_schema
+                    .as_ref()
+                    .and_then(|spec| spec.schema.as_ref())
+                    .ok_or_else(|| {
+                        ApiError::bad_request(
+                            "missing_json_schema",
+                            "response_format of type 'json_schema' requires json_schema.schema",
+                        )
+                    })?;
+                Some(OutputConstraint::json_schema(schema.to_string()))
+            }
+            other => {
+                return Err(ApiError::bad_request(
+                    "unsupported_response_format",
+                    format!(
+                        "response_format type '{other}' is not supported; use 'text' or 'json_schema'"
+                    ),
+                ));
+            }
+        },
+    };
+    let from_regex = match req.regex.as_deref() {
+        None => None,
+        Some("") => {
+            return Err(ApiError::bad_request(
+                "empty_regex",
+                "field 'regex' must not be empty",
+            ));
+        }
+        Some(pattern) => Some(OutputConstraint::regex(pattern)),
+    };
+    match (from_format, from_regex) {
+        (Some(_), Some(_)) => Err(ApiError::bad_request(
+            "conflicting_output_constraints",
+            "set either 'response_format' (json_schema) or 'regex', not both",
+        )),
+        (format, regex) => Ok(format.or(regex)),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -164,12 +243,15 @@ pub async fn chat_completions(
         ));
     }
     let _ = (req.temperature, req.top_p, req.max_tokens);
+    let constraint = requested_output_constraint(&req)?;
     let prompt = format_chat_prompt(&req.messages);
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = now_unix();
 
     if req.stream {
-        let stream = manager.generate_stream(&req.model, &prompt).await?;
+        let stream = manager
+            .generate_stream(&req.model, &prompt, constraint)
+            .await?;
         let session_id = stream.session_id.clone();
         let mut rx = stream.rx;
         let model = req.model.clone();
@@ -267,7 +349,7 @@ pub async fn chat_completions(
         Ok(response)
     } else {
         let (text, prompt_tokens, completion_tokens) =
-            manager.generate(&req.model, &prompt).await?;
+            manager.generate(&req.model, &prompt, constraint).await?;
         let response = ChatCompletionResponse {
             id: completion_id,
             object: "chat.completion",
@@ -326,7 +408,9 @@ pub async fn completions(
     let created = now_unix();
 
     if req.stream {
-        let stream = manager.generate_stream(&req.model, &req.prompt).await?;
+        let stream = manager
+            .generate_stream(&req.model, &req.prompt, None)
+            .await?;
         let session_id = stream.session_id.clone();
         let mut rx = stream.rx;
         let model = req.model.clone();
@@ -394,7 +478,7 @@ pub async fn completions(
         Ok(response)
     } else {
         let (text, prompt_tokens, completion_tokens) =
-            manager.generate(&req.model, &req.prompt).await?;
+            manager.generate(&req.model, &req.prompt, None).await?;
         let response = CompletionResponse {
             id: completion_id,
             object: "text_completion",

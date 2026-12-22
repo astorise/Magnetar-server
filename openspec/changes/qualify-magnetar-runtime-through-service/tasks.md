@@ -19,6 +19,9 @@ Each item below depends on Magnetar tasks that must be ticked on Magnetar `main`
 
 - [ ] 3.1 Continuous batching (Magnetar `serve-continuous-batches-with-qos` 2.1, 4.1, 5.1): route concurrent requests through the Runtime serving loop instead of one `run_first_native_generation` per request, with isolated KV and per-session cancellation. Needs the Runtime serving entry point to be public; open a Magnetar issue if it is not.
 - [ ] 3.2 Output constraints: expose `response_format` (JSON Schema) and a regex/grammar field on `/v1/chat/completions`, mapped to the Runtime constraint API, with unsupported constraints returning a structured error and no unconstrained fallback.
+  - Implemented on the `magnetar-runtime` pin `7a410bf5` (`turn_with_parameters`, `OutputConstraint::regex` / `json_schema`). Verified: `tests/output_constraints.rs` (6 tests: constrained regex non-streaming and streaming match the pattern, json_schema enum output is one of the values, unsupported and malformed constraints return 400, `text` format equals no format). Mutation check: ignoring the constraint fails the three constrained-output tests. `cargo fmt --check`, `clippy -D warnings` and `cargo test --workspace` pass.
+  - Not ticked: the preamble of this section requires Magnetar `enforce-precompiled-output-constraints` 2.1 to be ticked on Magnetar `main`; it is unticked at the pin `7a410bf5`. Tick this item once that is ticked upstream.
+  - Known limit: the fixture generates at most 4 tokens, and a grammar not completed within that budget returns the unvalidated prefix (see README, "Output constraints").
 - [ ] 3.3 Prefix reuse: expose the sharing scope (per tenant/session) and report cached-token counts in `usage`.
 - [ ] 3.4 Speculation: expose the speculation settings and drafted/accepted counts in `usage`.
 - [ ] 3.5 Adapters and multiple models: expose adapter selection per request and resident-model quotas on `/api/models/load`.

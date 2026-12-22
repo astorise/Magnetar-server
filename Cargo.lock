@@ -986,7 +986,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 [[package]]
 name = "magnetar-core"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar?rev=529d75482bc13a5ebcf2b019cd16d716c365ac2c#529d75482bc13a5ebcf2b019cd16d716c365ac2c"
+source = "git+https://github.com/astorise/Magnetar?rev=208dfddbcd46b50a35408eb2c860322a7a101932#208dfddbcd46b50a35408eb2c860322a7a101932"
 dependencies = [
  "ed25519-dalek",
  "sha2 0.11.3",
@@ -995,7 +995,7 @@ dependencies = [
 [[package]]
 name = "magnetar-engine"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar?rev=529d75482bc13a5ebcf2b019cd16d716c365ac2c#529d75482bc13a5ebcf2b019cd16d716c365ac2c"
+source = "git+https://github.com/astorise/Magnetar?rev=208dfddbcd46b50a35408eb2c860322a7a101932#208dfddbcd46b50a35408eb2c860322a7a101932"
 dependencies = [
  "magnetar-core",
  "magnetar-graph",
@@ -1009,7 +1009,7 @@ dependencies = [
 [[package]]
 name = "magnetar-graph"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar?rev=529d75482bc13a5ebcf2b019cd16d716c365ac2c#529d75482bc13a5ebcf2b019cd16d716c365ac2c"
+source = "git+https://github.com/astorise/Magnetar?rev=208dfddbcd46b50a35408eb2c860322a7a101932#208dfddbcd46b50a35408eb2c860322a7a101932"
 dependencies = [
  "magnetar-core",
 ]
@@ -1017,7 +1017,7 @@ dependencies = [
 [[package]]
 name = "magnetar-kernel"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar?rev=529d75482bc13a5ebcf2b019cd16d716c365ac2c#529d75482bc13a5ebcf2b019cd16d716c365ac2c"
+source = "git+https://github.com/astorise/Magnetar?rev=208dfddbcd46b50a35408eb2c860322a7a101932#208dfddbcd46b50a35408eb2c860322a7a101932"
 dependencies = [
  "flate2",
  "magnetar-core",
@@ -1031,7 +1031,7 @@ dependencies = [
 [[package]]
 name = "magnetar-model"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar?rev=529d75482bc13a5ebcf2b019cd16d716c365ac2c#529d75482bc13a5ebcf2b019cd16d716c365ac2c"
+source = "git+https://github.com/astorise/Magnetar?rev=208dfddbcd46b50a35408eb2c860322a7a101932#208dfddbcd46b50a35408eb2c860322a7a101932"
 dependencies = [
  "magnetar-core",
  "magnetar-graph",
@@ -1044,7 +1044,7 @@ dependencies = [
 [[package]]
 name = "magnetar-provider-api"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar?rev=529d75482bc13a5ebcf2b019cd16d716c365ac2c#529d75482bc13a5ebcf2b019cd16d716c365ac2c"
+source = "git+https://github.com/astorise/Magnetar?rev=208dfddbcd46b50a35408eb2c860322a7a101932#208dfddbcd46b50a35408eb2c860322a7a101932"
 dependencies = [
  "magnetar-core",
  "magnetar-graph",
@@ -1054,7 +1054,7 @@ dependencies = [
 [[package]]
 name = "magnetar-runtime"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar?rev=529d75482bc13a5ebcf2b019cd16d716c365ac2c#529d75482bc13a5ebcf2b019cd16d716c365ac2c"
+source = "git+https://github.com/astorise/Magnetar?rev=208dfddbcd46b50a35408eb2c860322a7a101932#208dfddbcd46b50a35408eb2c860322a7a101932"
 dependencies = [
  "magnetar-core",
  "magnetar-engine",

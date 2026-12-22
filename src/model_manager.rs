@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use magnetar_runtime::{FirstNativeChatSession, ModelRef, register_qwen_component_artifact};
+use magnetar_runtime::output_constraints::{self, OutputConstraint};
+use magnetar_runtime::{
+    FirstNativeChatSession, GenerationParameters, ModelRef, register_qwen_component_artifact,
+};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
@@ -64,6 +67,23 @@ pub struct SystemInfo {
     pub total_requests: u64,
     pub cancelled_requests: u64,
     pub cancelled_session_ids: Vec<String>,
+}
+
+/// Builds the generation parameters for one turn. Without a constraint these
+/// are `GenerationParameters::greedy()`, the same parameters `turn` uses, so
+/// unconstrained output is unchanged. A constraint is compiled once here, under
+/// its budgets, so an unsupported or invalid grammar is a 400 before any
+/// session opens. The runtime binds the vocabulary when the turn starts.
+pub fn chat_turn_parameters(
+    constraint: Option<OutputConstraint>,
+) -> Result<GenerationParameters, ApiError> {
+    let mut parameters = GenerationParameters::greedy();
+    if let Some(constraint) = constraint {
+        output_constraints::compile(&constraint.grammar, &constraint.budgets)
+            .map_err(ApiError::from_constraint_error)?;
+        parameters.output_constraint = Some(constraint);
+    }
+    Ok(parameters)
 }
 
 struct ResidentEntry {
@@ -324,13 +344,17 @@ impl ModelManager {
 
     /// Executes a non-streaming generation through `magnetar-runtime` on a
     /// blocking worker thread, inside its own persistent runtime session.
+    /// `constraint` (when `Some`) makes every emitted token follow the grammar;
+    /// an unsupported or invalid constraint fails with 400 before admission.
     pub async fn generate(
         self: &Arc<Self>,
         model_id: &str,
         prompt: &str,
+        constraint: Option<OutputConstraint>,
     ) -> Result<(String, usize, usize), ApiError> {
         let model_ref = ModelRef::new(model_id)
             .map_err(|err| ApiError::bad_request("invalid_model_ref", err.to_string()))?;
+        let parameters = chat_turn_parameters(constraint)?;
         let permit = self.try_acquire_admission()?;
         let accounting = self.begin_request(model_ref.as_str());
         let prompt_owned = prompt.to_string();
@@ -347,7 +371,7 @@ impl ModelManager {
                 .map_err(ApiError::from_runtime_error)?;
             let session_id = session.session_id().as_str().to_string();
             tracing::info!(%session_id, model = %model_key, "runtime session opened for generation");
-            match session.turn(&prompt_owned, MAX_NEW_TOKENS) {
+            match session.turn_with_parameters(&prompt_owned, MAX_NEW_TOKENS, parameters) {
                 Ok(generated) => {
                     if let Err(err) = session.close() {
                         tracing::warn!(%session_id, error = ?err, "failed to close runtime session");
@@ -380,9 +404,11 @@ impl ModelManager {
         self: &Arc<Self>,
         model_id: &str,
         prompt: &str,
+        constraint: Option<OutputConstraint>,
     ) -> Result<GenerationStream, ApiError> {
         let model_ref = ModelRef::new(model_id)
             .map_err(|err| ApiError::bad_request("invalid_model_ref", err.to_string()))?;
+        let parameters = chat_turn_parameters(constraint)?;
         let permit = self.try_acquire_admission()?;
         let accounting = self.begin_request(model_ref.as_str());
         let prompt_owned = prompt.to_string();
@@ -412,7 +438,7 @@ impl ModelManager {
                 manager.record_cancellation(&session_id);
                 return;
             }
-            match session.turn(&prompt_owned, MAX_NEW_TOKENS) {
+            match session.turn_with_parameters(&prompt_owned, MAX_NEW_TOKENS, parameters) {
                 Ok(generated) => {
                     let words: Vec<&str> = generated.text.split_inclusive(' ').collect();
                     let chunks: Vec<&str> = if words.is_empty() {
