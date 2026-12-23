@@ -31,7 +31,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install cargo-deny
-        uses: taiki-e/install-action@24a2e912146bba35f5885e1f84c1f7666ebb224f # cargo-deny
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-deny
       - name: Check advisories, bans, licenses and sources
         run: cargo deny --all-features check
 
