@@ -13,4 +13,4 @@
 - [x] 3.1 Serve a real checkpoint: load, chat, second request without a load, stream, client that leaves, unload (design.md, "Measured").
 
 ## 4. Follow-up
-- [ ] 4.1 Pin a Magnetar commit whose text deltas hold back an incomplete character, and test a character that spans several tokens.
+- [x] 4.1 Pin a Magnetar commit whose text deltas hold back an incomplete character, and test a character that spans several tokens. Pinned: `35452b18` (Magnetar `main` at PR #793). Test: `a_character_of_several_tokens_is_sent_whole`, which receives `�` with the previous pin.

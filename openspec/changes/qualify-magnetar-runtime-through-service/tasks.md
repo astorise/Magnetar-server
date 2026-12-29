@@ -2,7 +2,8 @@
 - [x] 1.1 Pin `magnetar-runtime` to Magnetar `main` (`af04399d`); `cargo test --workspace` passes (5 existing HTTP tests).
 - Pin log: `af04399d` → `6bb1202` (renovate PR #20) → `529d7548` (this change; Magnetar `main` at PR #426, includes the PR #423 OpenSpec archiving of `attribute-redacted-inference-costs` and `operate-paged-kv-storage` and the PR #425 runtime refactor). `cargo check --locked --all-targets` and the full test suite pass on `529d7548`.
 - Pin log: `ad951585` → `9df27e50` (Magnetar `main` at PR #789). The Runtime accepts one Qwen Component, by digest, and Magnetar has rebuilt it since (contract 1.21), so `fixtures/qwen-real.component.wasm` moves with the pin. With the pin alone, 12 of the 18 tests failed: loading answered `200` and every generation answered `500` with `DigestMismatch`. All 18 pass with both.
-- Pin log: `9df27e50` → `cc36c617` (head of Magnetar PR #798, on top of PRs #783, #787 and #788: kernel signatures and evidence read from files). The Qwen Component is the same.
+- Pin log: `9df27e50` → `35452b18` (Magnetar `main` at PR #793). The Qwen Component and the module pins are the same. The last event of a generation now carries text, which the server forwards.
+- Pin log: `35452b18` → `8517bcd8` (head of Magnetar PR #798, on top of PRs #783, #787 and #788: kernel signatures and evidence read from files). The Qwen Component is the same.
 
 ## 2. A05 conformance through the service (Magnetar `connect-production-cli-and-service`)
 - [x] 2.1 Positive: N=4 concurrent chat requests on one resident model each return a complete, distinct completion, and `active_requests` settles to 0 (`tests/service_conformance.rs`). Reference CPU and the Qwen fixture only.

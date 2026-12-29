@@ -215,7 +215,7 @@ impl Files {
         self.write(&format!("kernels/{digest}.tar"), &bundle.archive);
         self.write(
             &format!("kernels/{digest}.signature.json"),
-            kernel_signature_document(&bundle.signature),
+            kernel_signature_document(&bundle.signature).expect("signature"),
         );
         self.write(
             &format!("kernels/{digest}.evidence.json"),

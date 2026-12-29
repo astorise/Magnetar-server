@@ -429,7 +429,6 @@ impl Checkpoint {
             let _ = events.send(Ok(StreamItem::Text(text)));
         };
         let mut filter = StopFilter::new(request.stop);
-        let mut written = String::new();
         let mut left = false;
         let mut stopped = false;
         let outcome = self
@@ -452,15 +451,15 @@ impl Checkpoint {
                     .as_ref()
                     .map(|template| template as &dyn ChatTemplateFormatter),
                 &mut |event| {
-                    let GenerationStreamEvent::Token { text_delta, .. } = event else {
-                        return ControlFlow::Continue(());
-                    };
-                    if events.is_closed() {
-                        left = true;
+                    // The last event has the text that no token completed. It
+                    // comes after a break too.
+                    let (GenerationStreamEvent::Token { text_delta, .. }
+                    | GenerationStreamEvent::Finished { text_delta, .. }) = event;
+                    left |= events.is_closed();
+                    if left || stopped {
                         return ControlFlow::Break(());
                     }
                     if let Some(text) = text_delta {
-                        written.push_str(&text);
                         stopped = filter.push(&text, emit);
                     }
                     if stopped {
@@ -473,11 +472,6 @@ impl Checkpoint {
             .map_err(ApiError::from_inference_error)?;
         if left {
             return Ok(None);
-        }
-        if !stopped {
-            // What the decoder was still holding, such as half a character.
-            let rest = outcome.text.strip_prefix(&written).unwrap_or_default();
-            stopped = filter.push(rest, emit);
         }
         if !stopped {
             filter.finish(emit);
