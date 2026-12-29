@@ -719,14 +719,23 @@ impl ModelManager {
         inputs: &[String],
     ) -> Result<(Vec<Vec<f32>>, usize), ApiError> {
         let model_ref = parse_model_ref(model_id)?;
-        if self.checkpoint_directory(&model_ref).is_some() {
-            return Err(ApiError::bad_request(
+        let unsupported = || {
+            ApiError::bad_request(
                 "embeddings_unsupported",
                 format!("model '{model_ref}' does not produce embeddings"),
-            ));
+            )
+        };
+        if self.checkpoint_directory(&model_ref).is_some() {
+            return Err(unsupported());
         }
         let _permit = self.try_acquire_admission()?;
-        let _ = self.load_model(model_ref.as_str())?;
+        // A loaded checkpoint answers without its files.
+        if self.with_loaded(&model_ref, |entry| {
+            entry.last_used_at = unix_timestamp_secs();
+            entry.checkpoint.is_some()
+        })? {
+            return Err(unsupported());
+        }
 
         let mut embeddings = Vec::with_capacity(inputs.len());
         let mut total_tokens = 0usize;
