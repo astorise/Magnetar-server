@@ -151,6 +151,21 @@ fn provider() -> Arc<dyn Provider> {
     Arc::new(RunsPreparedKernels::new(runs, StandIn::on(&cpu), PREFIX))
 }
 
+/// A kernel for the norms of one token, `width` values wide.
+struct Kernel<'a> {
+    image: &'a [u8],
+    width: u64,
+    architecture: &'a str,
+    /// Who runs it.
+    provider: &'a dyn Provider,
+    /// How it compares with the Reference CPU's.
+    outcome: DifferentialOutcome,
+}
+
+fn publisher_key() -> SigningKey {
+    SigningKey::from_bytes(&[7; 32])
+}
+
 /// A directory with a checkpoint, a kernel for its norms and what the operator
 /// writes to have it tried. Removed with the value.
 struct Files(PathBuf);
@@ -163,7 +178,13 @@ impl Files {
         ));
         support::write_checkpoint(&root.join("model"));
         let files = Self(root);
-        files.write_kernel(b"a kernel");
+        files.write_kernel(&Kernel {
+            image: b"a kernel",
+            width: support::HIDDEN as u64,
+            architecture: ARCHITECTURE,
+            provider: &NativeCpuProvider::new(),
+            outcome: DifferentialOutcome::matching(),
+        });
         files
     }
 
@@ -171,18 +192,23 @@ impl Files {
         std::fs::write(self.0.join(name), content).unwrap();
     }
 
-    fn write_kernel(&self, image: &[u8]) {
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let width = support::HIDDEN as u64;
-        let bundle = KernelBundle::sign(Fixture::RmsNorm, 1, width, ARCHITECTURE, image, &key)
-            .expect("a bundle");
+    fn write_kernel(&self, kernel: &Kernel) {
+        let bundle = KernelBundle::sign(
+            Fixture::RmsNorm,
+            1,
+            kernel.width,
+            kernel.architecture,
+            kernel.image,
+            &publisher_key(),
+        )
+        .expect("a bundle");
         let evidence = evidence(
             Fixture::RmsNorm,
             &bundle,
-            ARCHITECTURE,
-            &NativeCpuProvider::new().metadata().version,
+            kernel.architecture,
+            &kernel.provider.metadata().version,
             &ReferenceCpuProvider::new(),
-            &DifferentialOutcome::matching(),
+            &kernel.outcome,
         );
         std::fs::create_dir_all(self.0.join("kernels")).unwrap();
         let digest = &bundle.identity.manifest_digest().value;
@@ -421,4 +447,116 @@ fn a_file_that_says_too_little_or_too_much_is_refused() {
             Ok(_) => panic!("{field} = {value} was read"),
         }
     }
+}
+
+/// An answer and the time it took.
+#[cfg(feature = "cuda")]
+fn timed(queue: &jobs::Sender<Job>) -> (String, Duration) {
+    let started = std::time::Instant::now();
+    (text(ask(queue)), started.elapsed())
+}
+
+/// A kernel compiled from source, qualified and tuned on the first GPU, for the
+/// Qwen checkpoint in `MAGNETAR_TEST_CHECKPOINT`. It does what the built-in one
+/// does, so no gain is expected.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs an NVIDIA GPU, NVRTC and MAGNETAR_TEST_CHECKPOINT"]
+fn a_kernel_is_tuned_on_a_gpu() {
+    use magnetar_kernel_bundle_fixture::bench::qualify;
+    use magnetar_kernel_bundle_fixture::compile_cubin;
+
+    const REQUESTS: usize = 40;
+    let directory = std::env::var_os("MAGNETAR_TEST_CHECKPOINT").expect("a checkpoint");
+    let directory = PathBuf::from(directory);
+    let config = std::fs::read(directory.join("config.json")).expect("its configuration");
+    let config: Value = serde_json::from_slice(&config).expect("its configuration");
+    let width = config["hidden_size"].as_u64().expect("its width");
+    let open = || crate::device::Device::Cuda.provider();
+    let gpu = open().unwrap_or_else(|error| panic!("{}", error.message));
+    let api = gpu.kernel_preparation_api().expect("it prepares kernels");
+    let target = api.capability().targets.remove(0);
+    let image = compile_cubin(Fixture::RmsNorm.source(), &target.architecture)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let outcome = qualify(
+        gpu.as_ref(),
+        &ReferenceCpuProvider::new(),
+        Fixture::RmsNorm,
+        &image,
+        &target,
+        [1, width],
+        &publisher_key(),
+    )
+    .outcome;
+    let files = Files::new();
+    std::fs::remove_dir_all(files.0.join("kernels")).unwrap();
+    files.write_kernel(&Kernel {
+        image: &image,
+        width,
+        architecture: &target.architecture,
+        provider: gpu.as_ref(),
+        outcome,
+    });
+    drop(gpu);
+    let tuning = files
+        .with("prompts", json!(["Write three sentences about the sea."]))
+        .expect("a tuning");
+
+    let answers = |checkpoint: &mut Checkpoint, pause: Duration| {
+        let (queue, jobs) = jobs::channel();
+        let host = std::thread::spawn(move || {
+            let ask = |_| {
+                std::thread::sleep(pause);
+                timed(&queue)
+            };
+            (0..REQUESTS).map(ask).collect::<Vec<_>>()
+        });
+        checkpoint.answer(&jobs);
+        let (texts, mut times): (Vec<_>, Vec<_>) =
+            host.join().expect("the host").into_iter().unzip();
+        times.sort();
+        println!(
+            "[tuning] {REQUESTS} requests: median {:?}, longest {:?}, {:?}",
+            times[REQUESTS / 2],
+            times[REQUESTS - 1],
+            texts[0]
+        );
+        texts
+    };
+    let pause = Duration::from_millis(50);
+    let mut untuned = Checkpoint::load(&directory, open, None).expect("it loads");
+    let expected = answers(&mut untuned, pause);
+    assert!(expected.iter().all(|answer| answer == &expected[0]));
+    untuned.model.unload().expect("unloads");
+
+    let mut checkpoint = Checkpoint::load(&directory, open, Some(&tuning)).expect("it loads");
+    assert!(checkpoint.tuning.is_some(), "the Runtime takes the kernel");
+    assert_eq!(
+        answers(&mut checkpoint, pause),
+        expected,
+        "during the tuning"
+    );
+    let started = std::time::Instant::now();
+    while let Some(tuning) = &mut checkpoint.tuning {
+        if !tuning.step(&mut checkpoint.model) {
+            checkpoint.tuning = None;
+        }
+    }
+    println!(
+        "[tuning] the rest without a request: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        answers(&mut checkpoint, pause),
+        expected,
+        "after the tuning"
+    );
+    let operator = Fixture::RmsNorm.operator();
+    let report = checkpoint.model.tuning_campaign_report(&operator);
+    let report = report.expect("a campaign");
+    println!("[tuning] {:?}, {:?}", report.phase, report.usage);
+    let promotions = checkpoint.model.kernel_promotion_report(&operator);
+    println!("[tuning] {promotions:?}");
+    assert!(report.usage.candidate_evaluations > 0, "{:?}", report.phase);
+    checkpoint.model.unload().expect("unloads");
 }

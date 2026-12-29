@@ -7,5 +7,5 @@
 - [x] 1.6 Document the option, its file and its limits in the README.
 
 ## 2. Verification
-- [ ] 2.1 Tune a checkpoint on a real GPU with a delivered kernel: the campaign ends, and the answers are the same before, during and after it.
+- [ ] 2.1 Tune a checkpoint on a real GPU with a delivered kernel: the campaign ends, and the answers are the same before, during and after it. Test: `a_kernel_is_tuned_on_a_gpu`, ignored without a GPU.
 - [ ] 2.2 Let a kernel that is faster than the built-in one serve after a tuning. None exists yet.
