@@ -15,7 +15,10 @@ cargo run --release
 | `--host` | `MAGNETAR_HOST` | `127.0.0.1` | Bind address |
 | `--port` | `MAGNETAR_PORT` | `11434` | Listen port |
 | `--api-key` | `MAGNETAR_API_KEY` | *(none)* | Optional Bearer token for `/v1/*` and `/api/*` |
-| `--default-model` | `MAGNETAR_DEFAULT_MODEL` | *(none)* | Pre-load a model at startup (e.g. `qwen-test`) |
+| `--model-dir` | `MAGNETAR_MODEL_DIR` | *(none)* | Directory of checkpoints to serve, one per subdirectory (see [Serving a checkpoint](#serving-a-checkpoint)) |
+| `--device` | `MAGNETAR_DEVICE` | `cpu` | Where checkpoints run: `cpu`, or `cuda` in a build that has it (see [Running on an NVIDIA GPU](#running-on-an-nvidia-gpu)) |
+| `--kernel-tuning` | `MAGNETAR_KERNEL_TUNING` | *(none)* | File naming kernels to try on one checkpoint while it has no request (see [Trying kernels while idle](#trying-kernels-while-idle)) |
+| `--default-model` | `MAGNETAR_DEFAULT_MODEL` | *(none)* | Pre-load a model at startup (e.g. `qwen-test`), before the server listens |
 | `--cors-origins` | `MAGNETAR_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `--max-concurrent-requests` | `MAGNETAR_MAX_CONCURRENT_REQUESTS` | *(unbounded)* | Max concurrent inference requests before `429` (`rate_limit_error` / `admission_limit_exceeded`) |
 
@@ -36,10 +39,80 @@ curl -N http://127.0.0.1:11434/v1/chat/completions \
   -d '{"model":"qwen-test","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
 
+### Serving a checkpoint
+
+`qwen-test` is a built-in test model: it answers any prompt with a few letters. To serve a real model, put its Hugging Face files (`config.json`, `tokenizer.json`, `tokenizer_config.json`, `*.safetensors`, and `generation_config.json` or `chat_template.jinja` when it has them) in a subdirectory of `--model-dir`. The name of the subdirectory is the model id.
+
+```bash
+cargo run --release -- --model-dir ~/models   # holds ~/models/qwen2.5-0.5b-instruct/
+
+curl http://127.0.0.1:11434/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen2.5-0.5b-instruct","messages":[{"role":"user","content":"Hello!"}],"temperature":0.7}'
+```
+
+- The first request that names a checkpoint loads it, as `POST /api/models/load` does. It then stays in memory until `POST /api/models/unload`: later requests read nothing from disk.
+- Loading ends with the generation of one token, so that a checkpoint reported as loaded can answer. One that is incomplete, malformed or of an unsupported architecture is refused with a `400`. The bundled Model Component runs the Qwen2, Qwen2-MoE, Qwen3.5 and Qwen4-exp families; `Qwen2.5-0.5B-Instruct` is the one tried so far.
+- The operator vouches for the content of `--model-dir`: every checkpoint in it is trusted. A request can only name a direct subdirectory.
+- Without `--device cuda`, a checkpoint runs on the optimized CPU Provider, on every hardware thread (`MAGNETAR_CPU_THREADS` sets another number). On four cloud cores, `Qwen2.5-0.5B-Instruct` takes about 7 s to load, 1.5 GB of memory and 30 ms per token.
+- A model runs one generation at a time, in the order of the requests; the others wait. `--max-concurrent-requests` bounds how many.
+- `max_tokens` (512 when absent), `temperature`, `top_p`, `seed` and `stop` are followed. The answer is greedy when `temperature` is absent or `0`; otherwise it changes from one request to the next unless `seed` is set. The other defaults of `generation_config.json` are not applied, only its end tokens.
+- `/v1/embeddings` refuses a checkpoint: the Runtime computes no embeddings.
+
+### Running on an NVIDIA GPU
+
+```bash
+cargo run --release --features cuda -- --model-dir ~/models --device cuda
+```
+
+- The build needs no CUDA files. Running needs an NVIDIA driver, and `libnvrtc` of the CUDA 13 toolkit, which compiles the GPU's kernels when the server starts.
+- On an RTX 3060, `Qwen2.5-0.5B-Instruct` takes 4 ms per token and 1.4 GB of GPU memory, given back when it is unloaded. The server takes about 20 s to start, 35 s the first time on a machine, and the model 11 s to load.
+- The server refuses to start when it can use no GPU: it never falls back to the CPU.
+- Every checkpoint runs on the first GPU that the driver shows; `CUDA_VISIBLE_DEVICES` chooses another. `qwen-test` stays on the CPU.
+- The published binaries and the Docker image are built without this feature.
+
+### Trying kernels while idle
+
+Off by default. With `--kernel-tuning`, the server compares precompiled kernels that you supply with those that serve a checkpoint, while that checkpoint has no request. One that is faster replaces the kernel that serves, until the model is unloaded.
+
+```bash
+magnetar-server --model-dir ~/models --device cuda --kernel-tuning /srv/kernels/tuning.json
+```
+
+```json
+{
+  "model": "qwen2.5-0.5b-instruct",
+  "kernels": "bundles",
+  "candidates": ["sha256:<manifest digest>"],
+  "trust_store": "trust.yaml",
+  "publisher": "acme",
+  "suite": "kernel-bundle-bench@1",
+  "profile": { "name": "baseline-correctness", "version": 1 },
+  "prompts": ["Write a short story about the sea."]
+}
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `kernels` | Directory holding, for each candidate, `<digest>.tar` (the bundle), `<digest>.signature.json` (its publisher's signature) and `<digest>.evidence.json` (what a test bench found). Paths are relative to the directory of this file |
+| `candidates` | The kernels to try, in order, all for one operator |
+| `trust_store`, `publisher` | The keys you trust, and the publisher whose kernels may run |
+| `suite`, `profile` | The bench whose evidence you accept |
+| `prompts` | What is generated to compare two kernels, as plain text without the chat template |
+| `max_tokens` | Tokens generated for each prompt: `16` when absent, at least `2` |
+| `idle_seconds` | How long the checkpoint must have had no request: `5` when absent |
+| `budget` | `compute_seconds` (`600`), `memory_mib` (`1024`) and `elapsed_seconds` (`86400`): the tuning stops at the first one spent |
+
+- The Runtime decides. It takes a kernel only if its publisher is trusted, it is allowed and it is qualified, and lets it serve only if it gives the same tokens and is at least 10 % faster per token, without a regression above 2 % elsewhere. A smaller gain is logged and changes nothing. The [Magnetar guide](https://github.com/astorise/Magnetar/blob/main/docs/architecture/kernel-artifact-sources.md) describes the files and the rules.
+- A request that arrives during a measurement waits until it ends: at most three generations of the prompts. Keep them short.
+- Only the CUDA Provider takes kernels, so the server refuses to start with another device, as it does when `model` is not in the model directory or a file cannot be read. If the Runtime refuses the kernels, the server logs why and the checkpoint serves without them.
+- The files are read once, when the server starts. The outcome is in the logs, but not why a kernel was rejected at its first comparison. Nothing watches a kernel after it was chosen, and the choice is not kept: the next load of the model starts again.
+- No kernel faster than the built-in ones is known yet, so expect a tuning to change nothing.
+
 ### Sessions, Cancellation & Admission
 
-- Every inference request executes through its own `magnetar-runtime` session. Streaming responses carry that session id in the `x-magnetar-session-id` header, and lifecycle events are logged with it.
-- Dropping a streaming connection mid-generation cancels that runtime session. Cancellations are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`.
+- Every inference request executes through its own `magnetar-runtime` session. Streaming responses carry that session id in the `x-magnetar-session-id` header, and lifecycle events are logged with it. For a checkpoint, whose session the Runtime does not name, the server makes the id.
+- Dropping a streaming connection mid-generation cancels that runtime session; a checkpoint stops at its next token, and does so for a non-streaming request too. Cancellations are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`.
 - With `--max-concurrent-requests N`, inference requests beyond `N` in flight are rejected with HTTP `429` and an OpenAI error envelope.
 
 ### Output constraints
@@ -60,7 +133,13 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 
 - Regex supports literals, `[...]` classes with ranges and `\d \w \s`, alternation, groups, `?`, `*`, `+` and `{m,n}`. JSON Schema supports `object`, `string`, `integer`, `number`, `boolean`, `null`, `array` (single `items`), and `enum`/`const`. Anything else (for example `.` or a schema `pattern`) returns `400` with code `unsupported_output_constraint`; a malformed grammar returns `400` with `invalid_output_constraint`. A constrained request never falls back to unconstrained output.
 - `response_format` types other than `text` and `json_schema`, and setting both `response_format` and `regex`, return `400`.
-- Limitation: the Qwen fixture generates at most 4 new tokens per turn, and the server does not check that the output reached an accepting state. A grammar that cannot complete within that budget returns the prefix produced, with `finish_reason: "stop"`.
+- Limitation: `qwen-test` generates at most 4 new tokens per turn, and the server does not check that the output reached an accepting state. A grammar that cannot complete within that budget returns the prefix produced, with `finish_reason: "stop"`.
+
+## Updating Magnetar
+
+`magnetar-runtime`, the Hugging Face loader, the safetensors format and the CPU Provider move together. Take the commits of the last three from `repositories.lock` in the Magnetar commit chosen for `magnetar-runtime`, and set each of them everywhere it appears in `Cargo.toml`, the `[patch]` sections included: those give the modules the same Magnetar crates as the server.
+
+`fixtures/qwen-real.component.wasm` is a copy of `magnetar-runtime/fixtures/components/qwen-real.component.wasm` at the pinned `magnetar-runtime` commit. A pin update takes the `.wasm` file and its `.magnetar-component.yaml` from the same commit: the Runtime accepts that one Component, by digest. With another one, loading `qwen-test` still answers `200`, but every generation fails with `DigestMismatch`.
 
 ## Release Artifacts & Docker
 
