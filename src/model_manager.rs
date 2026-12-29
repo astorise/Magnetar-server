@@ -6,7 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use magnetar_runtime::output_constraints::{self, OutputConstraint};
 use magnetar_runtime::{
-    ChatMessage, FirstNativeChatSession, GenerationParameters, ModelRef, PromptInput,
+    ChatMessage, FirstNativeChatSession, GenerationParameters, ModelRef, PromptInput, Provider,
     register_qwen_component_artifact,
 };
 use serde::Serialize;
@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::config::ServerConfig;
 use crate::device::Device;
 use crate::error::ApiError;
+use crate::kernel_tuning::check_device;
 use crate::resident_model::{
     CheckpointRequest, Finished, ModelHandle, ResidentModel, StreamItem, StreamReceiver,
     model_failed,
@@ -251,6 +252,18 @@ pub struct Claim {
     _permit: Option<OwnedSemaphorePermit>,
 }
 
+impl Claim {
+    /// The claim of a request that no [`ModelManager`] admitted.
+    #[cfg(test)]
+    pub(crate) fn unmanaged() -> Self {
+        Self {
+            model_id: FIXTURE_MODEL.to_string(),
+            accounting: ModelManager::new(ServerConfig::default()).begin_request(),
+            _permit: None,
+        }
+    }
+}
+
 impl Drop for Claim {
     fn drop(&mut self) {
         if let Ok(mut models) = self.accounting.manager.models.lock()
@@ -281,6 +294,32 @@ pub struct ModelManager {
     admission: Option<Arc<Semaphore>>,
     cancelled_requests: AtomicU64,
     cancelled_session_ids: Mutex<Vec<String>>,
+}
+
+/// The checkpoint a reference names: a direct child of the model directory. A
+/// `ModelRef` holds no separator, `..` or drive, so the result stays inside the
+/// directory.
+fn checkpoint_directory(config: &ServerConfig, model_ref: &ModelRef) -> Option<PathBuf> {
+    if model_ref.as_str() == FIXTURE_MODEL {
+        return None;
+    }
+    let directory = config.model_dir.as_ref()?.join(model_ref.as_str());
+    directory.join("config.json").is_file().then_some(directory)
+}
+
+/// Refuses a `--kernel-tuning` that would never run: its checkpoint is not
+/// there, or `provider` takes no kernel.
+pub fn check_kernel_tuning(config: &ServerConfig, provider: &dyn Provider) -> Result<(), String> {
+    let Some(tuning) = &config.kernel_tuning else {
+        return Ok(());
+    };
+    check_device(provider)?;
+    let model = tuning.model();
+    ModelRef::new(model)
+        .ok()
+        .and_then(|model_ref| checkpoint_directory(config, &model_ref))
+        .map(drop)
+        .ok_or_else(|| format!("no checkpoint '{model}' in the model directory"))
 }
 
 impl ModelManager {
@@ -340,7 +379,10 @@ impl ModelManager {
         let checkpoint = match self.checkpoint_directory(model_ref) {
             Some(directory) => {
                 let started = Instant::now();
-                let checkpoint = ResidentModel::load(directory, self.config.device)?;
+                let device = self.config.device;
+                let tuning = self.config.kernel_tuning.clone();
+                let tuning = tuning.filter(|tuning| tuning.model() == model_ref.as_str());
+                let checkpoint = ResidentModel::load(directory, move || device.provider(), tuning)?;
                 tracing::info!(model = %model_ref, seconds = started.elapsed().as_secs_f32(), "checkpoint loaded");
                 Some(checkpoint)
             }
@@ -369,15 +411,8 @@ impl ModelManager {
             .map_err(|_| ApiError::internal("lock_poisoned", "model registry lock poisoned"))
     }
 
-    /// The checkpoint a reference names: a direct child of the model
-    /// directory. A `ModelRef` holds no separator, `..` or drive, so the
-    /// result stays inside the directory.
     fn checkpoint_directory(&self, model_ref: &ModelRef) -> Option<PathBuf> {
-        if model_ref.as_str() == FIXTURE_MODEL {
-            return None;
-        }
-        let directory = self.config.model_dir.as_ref()?.join(model_ref.as_str());
-        directory.join("config.json").is_file().then_some(directory)
+        checkpoint_directory(&self.config, model_ref)
     }
 
     /// Admits a request and takes its model for it, loading the model if

@@ -2,10 +2,12 @@
 //!
 //! The Runtime's loaded model stays on the thread that made it, so each model
 //! has its own: it loads the checkpoint, answers the requests one at a time in
-//! their order of arrival, and unloads.
+//! their order of arrival, and unloads. It may compare kernels meanwhile, when
+//! no request waits (see [`crate::kernel_tuning`]).
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, mpsc as jobs};
 use std::thread::JoinHandle;
 
@@ -22,14 +24,14 @@ use magnetar_runtime::tokenizer::{SpecialTokenKind, Tokenizer};
 use magnetar_runtime::{
     ChatTemplateFormatter, ComponentDigest, ComponentTrustStore, EosPolicy, FinishReason,
     GenerationParameters, GenerationStreamEvent, ModelArtifactSource, ProductionGenerationRequest,
-    ProductionLoadOptions, ProductionLoadedModel, PromptInput, StopConditions, TokenId,
+    ProductionLoadOptions, ProductionLoadedModel, PromptInput, Provider, StopConditions, TokenId,
     production_model_fixture, register_inference_component_artifact,
 };
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
-use crate::device::Device;
 use crate::error::ApiError;
+use crate::kernel_tuning::{IdleTuning, KernelTuning};
 use crate::model_manager::{Claim, QWEN_COMPONENT_BYTES, QWEN_COMPONENT_MANIFEST_BYTES};
 
 /// New tokens a request gets when it sets no `max_tokens`.
@@ -91,15 +93,19 @@ pub fn model_failed() -> ApiError {
 }
 
 impl ResidentModel {
-    /// Loads the checkpoint in `directory` on `device`. Blocks until it is
-    /// loaded.
-    pub fn load(directory: PathBuf, device: Device) -> Result<Self, ApiError> {
+    /// Loads the checkpoint in `directory` on `provider`, which the model's
+    /// thread opens. Blocks until it is loaded.
+    pub fn load(
+        directory: PathBuf,
+        provider: impl FnOnce() -> Result<Arc<dyn Provider>, ApiError> + Send + 'static,
+        tuning: Option<Arc<KernelTuning>>,
+    ) -> Result<Self, ApiError> {
         let (jobs, queue) = jobs::channel();
         let (ready, loaded) = jobs::channel();
         let thread = std::thread::Builder::new()
             .name("magnetar-model".into())
             .spawn(move || {
-                let checkpoint = match Checkpoint::load(&directory, device) {
+                let checkpoint = match Checkpoint::load(&directory, provider, tuning.as_deref()) {
                     Ok(checkpoint) => checkpoint,
                     Err(err) => {
                         let _ = ready.send(Err(err));
@@ -198,13 +204,19 @@ struct Checkpoint {
     chat_template: Option<HuggingFaceChatTemplateFormatter>,
     /// The Runtime stops at the end tokens of the request, not of the model.
     end_tokens: Vec<TokenId>,
+    /// Until it ends.
+    tuning: Option<IdleTuning>,
 }
 
 impl Checkpoint {
     /// Loads the Hugging Face checkpoint in `directory`, which the operator
     /// authorized with `--model-dir`: that is what makes its digest trusted.
     /// The Runtime still checks the artifact, its shapes and its digests.
-    fn load(directory: &Path, device: Device) -> Result<Self, ApiError> {
+    fn load(
+        directory: &Path,
+        provider: impl FnOnce() -> Result<Arc<dyn Provider>, ApiError>,
+        tuning: Option<&KernelTuning>,
+    ) -> Result<Self, ApiError> {
         let source = ProductionModelSource::authorized_local_bundle(
             ModelArtifactSource::LocalPath(directory.to_path_buf()),
             directory.to_path_buf(),
@@ -303,11 +315,13 @@ impl Checkpoint {
         let fixture =
             production_model_fixture(manifest, tokenizer.metadata().clone(), Arc::new(tokenizer))
                 .map_err(ApiError::from_conformance_error)?;
+        let provider = provider()?;
+        let allowed = tuning.map(|tuning| tuning.allow(provider.as_ref()).map(|()| tuning));
         let model = ProductionLoadedModel::load_with_options(
             fixture,
             ingested.payload_source.as_ref(),
             trust,
-            device.provider()?,
+            provider.clone(),
             Some(component.digest),
             ProductionLoadOptions::default(),
         )
@@ -316,8 +330,18 @@ impl Checkpoint {
             model,
             chat_template,
             end_tokens,
+            tuning: None,
         };
         checkpoint.check_that_it_runs()?;
+        // The model serves without the operator's kernels too.
+        checkpoint.tuning = allowed.and_then(|allowed| {
+            allowed
+                .and_then(|tuning| {
+                    IdleTuning::start(tuning, &mut checkpoint.model, provider.as_ref())
+                })
+                .inspect_err(|reason| tracing::warn!(%reason, "no kernel is tuned"))
+                .ok()
+        });
         Ok(checkpoint)
     }
 
@@ -350,11 +374,36 @@ impl Checkpoint {
 
     /// Answers the queued requests until every [`ModelHandle`] is gone.
     fn serve(mut self, queue: jobs::Receiver<Job>) -> Result<(), ApiError> {
-        for Job {
+        self.answer(&queue);
+        self.model.unload().map_err(ApiError::from_inference_error)
+    }
+
+    /// The next request, or `None` once every [`ModelHandle`] is gone. The
+    /// tuning goes on while there is none.
+    fn next(&mut self, queue: &jobs::Receiver<Job>) -> Option<Job> {
+        while let Some(tuning) = &mut self.tuning {
+            match queue.recv_timeout(tuning.wait()) {
+                Ok(job) => {
+                    tuning.interrupted();
+                    return Some(job);
+                }
+                Err(RecvTimeoutError::Disconnected) => return None,
+                Err(RecvTimeoutError::Timeout) => {
+                    if !tuning.step(&mut self.model) {
+                        self.tuning = None;
+                    }
+                }
+            }
+        }
+        queue.recv().ok()
+    }
+
+    fn answer(&mut self, queue: &jobs::Receiver<Job>) {
+        while let Some(Job {
             request,
             events,
             claim,
-        } in queue
+        }) = self.next(queue)
         {
             let result = self.generate(request, &events);
             // Before the last event: a client that has it may unload the model.
@@ -363,7 +412,6 @@ impl Checkpoint {
                 let _ = events.send(finished.map(StreamItem::Finished));
             }
         }
-        self.model.unload().map_err(ApiError::from_inference_error)
     }
 
     /// Generates, sending each piece of text as it is produced. `Ok(None)`
@@ -525,6 +573,9 @@ fn started_length(text: &str, stop: &str) -> usize {
         .find(|length| text.ends_with(&stop[..*length]))
         .unwrap_or(0)
 }
+
+#[cfg(test)]
+mod tuning_tests;
 
 #[cfg(test)]
 mod tests {

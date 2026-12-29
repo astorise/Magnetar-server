@@ -14,7 +14,7 @@ futures-util = "0.3"
 magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "61348f1be03ad728ecdc10277c9075d0a1a6ea64" }
 magnetar-provider-cpu = { git = "https://github.com/astorise/Magnetar-provider-CPU", rev = "d1f12555ff750ca4f064aaf33b0a379df5ceb06f" }
 magnetar-provider-cuda = { git = "https://github.com/astorise/Magnetar-provider-CUDA", rev = "cd17c3f16e845a2e3ce14f68d7ac9f1d8b376e1d", optional = true }
-magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
@@ -33,25 +33,29 @@ cuda = ["dep:magnetar-provider-cuda"]
 libc = "0.2"
 
 [dev-dependencies]
+ed25519-dalek = "3.0.0"
 http-body-util = "0.1"
+# A Provider that takes delivered kernels without a GPU, and signed kernels.
+magnetar-integration-resident-provider = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
+magnetar-kernel-bundle-fixture = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
 
 # Magnetar's modules name its crates by path (`../../magnetar-runtime`), as in
 # a Magnetar checkout. Built from their own repositories, they take them here.
 [patch."https://github.com/astorise/Magnetar-loader-HuggingFace"]
-magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
 magnetar-format-safetensors = { git = "https://github.com/astorise/Magnetar-format-safetensors", rev = "593321f951a785c6b89447427648d163ea4a3174" }
 
 [patch."https://github.com/astorise/Magnetar-format-safetensors"]
-magnetar-model = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+magnetar-model = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
 
 [patch."https://github.com/astorise/Magnetar-provider-CPU"]
-magnetar-core = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
-magnetar-graph = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
-magnetar-kernel = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
-magnetar-provider-api = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+magnetar-core = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
+magnetar-graph = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
+magnetar-kernel = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
+magnetar-provider-api = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
 
 [patch."https://github.com/astorise/Magnetar-provider-CUDA"]
-magnetar-core = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
-magnetar-graph = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
-magnetar-kernel = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
-magnetar-provider-api = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+magnetar-core = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
+magnetar-graph = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
+magnetar-kernel = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }
+magnetar-provider-api = { git = "https://github.com/astorise/Magnetar", rev = "cc36c6171b77b2df5f9dd8f630de0c83bbc9bde0" }

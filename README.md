@@ -17,6 +17,7 @@ cargo run --release
 | `--api-key` | `MAGNETAR_API_KEY` | *(none)* | Optional Bearer token for `/v1/*` and `/api/*` |
 | `--model-dir` | `MAGNETAR_MODEL_DIR` | *(none)* | Directory of checkpoints to serve, one per subdirectory (see [Serving a checkpoint](#serving-a-checkpoint)) |
 | `--device` | `MAGNETAR_DEVICE` | `cpu` | Where checkpoints run: `cpu`, or `cuda` in a build that has it (see [Running on an NVIDIA GPU](#running-on-an-nvidia-gpu)) |
+| `--kernel-tuning` | `MAGNETAR_KERNEL_TUNING` | *(none)* | File naming kernels to try on one checkpoint while it has no request (see [Trying kernels while idle](#trying-kernels-while-idle)) |
 | `--default-model` | `MAGNETAR_DEFAULT_MODEL` | *(none)* | Pre-load a model at startup (e.g. `qwen-test`), before the server listens |
 | `--cors-origins` | `MAGNETAR_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `--max-concurrent-requests` | `MAGNETAR_MAX_CONCURRENT_REQUESTS` | *(unbounded)* | Max concurrent inference requests before `429` (`rate_limit_error` / `admission_limit_exceeded`) |
@@ -69,6 +70,44 @@ cargo run --release --features cuda -- --model-dir ~/models --device cuda
 - The server refuses to start when it can use no GPU: it never falls back to the CPU.
 - Every checkpoint runs on the first GPU that the driver shows; `CUDA_VISIBLE_DEVICES` chooses another. `qwen-test` stays on the CPU.
 - The published binaries and the Docker image are built without this feature.
+
+### Trying kernels while idle
+
+Off by default. With `--kernel-tuning`, the server compares precompiled kernels that you supply with those that serve a checkpoint, while that checkpoint has no request. One that is faster replaces the kernel that serves, until the model is unloaded.
+
+```bash
+magnetar-server --model-dir ~/models --device cuda --kernel-tuning /srv/kernels/tuning.json
+```
+
+```json
+{
+  "model": "qwen2.5-0.5b-instruct",
+  "kernels": "bundles",
+  "candidates": ["sha256:<manifest digest>"],
+  "trust_store": "trust.yaml",
+  "publisher": "acme",
+  "suite": "kernel-bundle-bench@1",
+  "profile": { "name": "baseline-correctness", "version": 1 },
+  "prompts": ["Write a short story about the sea."]
+}
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `kernels` | Directory holding, for each candidate, `<digest>.tar` (the bundle), `<digest>.signature.json` (its publisher's signature) and `<digest>.evidence.json` (what a test bench found). Paths are relative to the directory of this file |
+| `candidates` | The kernels to try, in order, all for one operator |
+| `trust_store`, `publisher` | The keys you trust, and the publisher whose kernels may run |
+| `suite`, `profile` | The bench whose evidence you accept |
+| `prompts` | What is generated to compare two kernels, as plain text without the chat template |
+| `max_tokens` | Tokens generated for each prompt: `16` when absent, at least `2` |
+| `idle_seconds` | How long the checkpoint must have had no request: `5` when absent |
+| `budget` | `compute_seconds` (`600`), `memory_mib` (`1024`) and `elapsed_seconds` (`86400`): the tuning stops at the first one spent |
+
+- The Runtime decides. It takes a kernel only if its publisher is trusted, it is allowed and it is qualified, and lets it serve only if it gives the same tokens and is at least 10 % faster per token, without a regression above 2 % elsewhere. A smaller gain is logged and changes nothing. The [Magnetar guide](https://github.com/astorise/Magnetar/blob/main/docs/architecture/kernel-artifact-sources.md) describes the files and the rules.
+- A request that arrives during a measurement waits until it ends: at most three generations of the prompts. Keep them short.
+- Only the CUDA Provider takes kernels, so the server refuses to start with another device, as it does when `model` is not in the model directory or a file cannot be read. If the Runtime refuses the kernels, the server logs why and the checkpoint serves without them.
+- The files are read once, when the server starts. The outcome is in the logs. Nothing watches a kernel after it was chosen, and the choice is not kept: the next load of the model starts again.
+- No kernel faster than the built-in ones is known yet, so expect a tuning to change nothing.
 
 ### Sessions, Cancellation & Admission
 
