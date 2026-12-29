@@ -78,8 +78,6 @@ stopped by themselves. The optimized Provider's threads sleep between requests:
 0.09 s of CPU in 8 s with the model loaded.
 
 ## Limits
-- A character that spans several tokens is received as `�`: the Runtime's
-  text deltas do not hold back an incomplete character. The fix belongs to
-  Magnetar (task 4.1).
+- An answer that `max_tokens` cuts inside a character ends with `�`.
 - The Runtime does not refuse a prompt longer than the model's context.
 - The Android release build with the new dependencies was not run.

@@ -337,6 +337,46 @@ async fn a_stream_sends_the_text_in_pieces() {
     );
 }
 
+/// The model's first two tokens are made the two bytes of `é`: they are sent
+/// as one character, and the first one alone as a replacement character.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_character_of_several_tokens_is_sent_whole() {
+    let dir = ModelDir::new("character");
+    let app = dir.app();
+    let pieces = pieces_of(&app, 2).await;
+    let [first, second] = &pieces[..] else {
+        panic!("one piece per token: {pieces:?}");
+    };
+    assert!(first != second && ![first, second].contains(&&"hi".to_string()));
+
+    let path = dir.checkpoint().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let vocabulary = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    for (token, byte) in [(first, "<0xC3>"), (second, "<0xA9>")] {
+        let id = vocabulary.remove(token).unwrap();
+        vocabulary.insert(byte.into(), id);
+    }
+    tokenizer["decoder"] = json!({"type": "ByteFallback"});
+    fs::write(path, tokenizer.to_string()).unwrap();
+    send(&app, request("/api/models/unload", json!({"model": MODEL}))).await;
+
+    assert_eq!(pieces_of(&app, 2).await, ["é"]);
+    assert_eq!(pieces_of(&app, 1).await, ["\u{FFFD}"]);
+    let (_, whole) = chat(&app, json!({"max_tokens": 2})).await;
+    assert_eq!(text_of(&whole), "é");
+}
+
+/// The pieces of text of a streamed answer.
+async fn pieces_of(app: &Router, max_tokens: usize) -> Vec<String> {
+    let (body, _) = stream(app, json!({"max_tokens": max_tokens})).await;
+    let bytes = body.collect().await.unwrap().to_bytes();
+    events_of(std::str::from_utf8(&bytes).unwrap())
+        .iter()
+        .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+        .map(str::to_string)
+        .collect()
+}
+
 /// A client that leaves stops its generation, and the model answers the next
 /// request.
 #[tokio::test(flavor = "multi_thread")]

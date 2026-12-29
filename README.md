@@ -57,7 +57,6 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 - A model runs one generation at a time, in the order of the requests; the others wait. `--max-concurrent-requests` bounds how many.
 - `max_tokens` (512 when absent), `temperature`, `top_p`, `seed` and `stop` are followed. The answer is greedy when `temperature` is absent or `0`; otherwise it changes from one request to the next unless `seed` is set. The other defaults of `generation_config.json` are not applied, only its end tokens.
 - `/v1/embeddings` refuses a checkpoint: the Runtime computes no embeddings.
-- Known defect: a character that spans several tokens, as many emoji do, is received as `�`. The fix belongs to the Runtime.
 
 ### Running on an NVIDIA GPU
 
