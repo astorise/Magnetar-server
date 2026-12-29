@@ -276,6 +276,11 @@ async fn a_loaded_checkpoint_answers_without_its_files() {
     let (_, second) = chat(&app, json!({"max_tokens": 5})).await;
     assert_eq!(text_of(&second), text_of(&first));
 
+    let embedding = json!({"model": MODEL, "input": "hi"});
+    let (status, body) = send(&app, request("/v1/embeddings", embedding)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "embeddings_unsupported");
+
     let (status, body) = send(&app, request("/api/models/unload", json!({"model": MODEL}))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(status_of(&app, MODEL).await.is_none(), "its files are gone");
