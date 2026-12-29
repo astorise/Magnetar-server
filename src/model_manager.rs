@@ -154,6 +154,7 @@ impl TurnRequest {
                 ));
             }
         };
+        parameters.top_p = self.top_p;
         if let Some(temperature) = self.temperature.filter(|value| *value != 0.0) {
             parameters.temperature = temperature;
             parameters.greedy = false;
@@ -161,11 +162,15 @@ impl TurnRequest {
             // Without a seed the Runtime derives one from the scores, which
             // would answer the same request the same way every time.
             parameters.seed = self.seed.or_else(|| Some(Uuid::new_v4().as_u64_pair().0));
-            parameters.top_p = self.top_p;
         }
         parameters
             .validate()
             .map_err(|err| ApiError::bad_request("invalid_parameters", err.to_string()))?;
+        if parameters.greedy {
+            // It changes nothing there, and the Runtime picks a token faster
+            // without it.
+            parameters.top_p = None;
+        }
         Ok(CheckpointRequest {
             prompt,
             parameters,
