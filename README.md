@@ -62,6 +62,10 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 - `response_format` types other than `text` and `json_schema`, and setting both `response_format` and `regex`, return `400`.
 - Limitation: the Qwen fixture generates at most 4 new tokens per turn, and the server does not check that the output reached an accepting state. A grammar that cannot complete within that budget returns the prefix produced, with `finish_reason: "stop"`.
 
+## Updating Magnetar
+
+`fixtures/qwen-real.component.wasm` is a copy of `magnetar-runtime/fixtures/components/qwen-real.component.wasm` at the pinned `magnetar-runtime` commit. A pin update takes the `.wasm` file and its `.magnetar-component.yaml` from the same commit: the Runtime accepts that one Component, by digest. With another one, loading `qwen-test` still answers `200`, but every generation fails with `DigestMismatch`.
+
 ## Release Artifacts & Docker
 
 Tagging a release (`git tag v0.1.0 && git push origin v0.1.0`) builds and publishes:
