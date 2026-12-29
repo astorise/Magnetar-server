@@ -7,5 +7,8 @@
 - [x] 1.6 Document the option, its file and its limits in the README.
 
 ## 2. Verification
-- [ ] 2.1 Tune a checkpoint on a real GPU with a delivered kernel: the campaign ends, and the answers are the same before, during and after it. Test: `a_kernel_is_tuned_on_a_gpu`, ignored without a GPU.
+- [x] 2.1 Tune a checkpoint on a real GPU with a delivered kernel: the campaign ends, and the answers are the same before, during and after it. Test: `a_kernel_is_tuned_on_a_gpu`, ignored without a GPU.
+  - 2026-12-29, commit 3ce32602, RTX 3060, `Qwen2.5-0.5B-Instruct` (Magnetar run 52537032025): the test passes. The kernel is an `rmsnorm` compiled from source that computes what the built-in one does, so no gain was expected.
+  - The campaign ended after one full comparison, 2.3 s of measurement and 18 MiB of GPU memory, and the built-in kernel kept serving. The kernel gave the same tokens and was rejected at that comparison. The Runtime's report does not say why.
+  - 40 requests, 50 ms apart, took 50 ms each at the median before the tuning (longest 105 ms), 92 ms during it (longest 198 ms) and 52 ms after it (longest 56 ms). The test sets `idle_seconds` to 0 so that requests meet measurements; with the default of 5 s only the first request after a pause can.
 - [ ] 2.2 Let a kernel that is faster than the built-in one serve after a tuning. None exists yet.

@@ -107,7 +107,7 @@ magnetar-server --model-dir ~/models --device cuda --kernel-tuning /srv/kernels/
 - The Runtime decides. It takes a kernel only if its publisher is trusted, it is allowed and it is qualified, and lets it serve only if it gives the same tokens and is at least 10 % faster per token, without a regression above 2 % elsewhere. A smaller gain is logged and changes nothing. The [Magnetar guide](https://github.com/astorise/Magnetar/blob/main/docs/architecture/kernel-artifact-sources.md) describes the files and the rules.
 - A request that arrives during a measurement waits until it ends: at most three generations of the prompts. Keep them short.
 - Only the CUDA Provider takes kernels, so the server refuses to start with another device, as it does when `model` is not in the model directory or a file cannot be read. If the Runtime refuses the kernels, the server logs why and the checkpoint serves without them.
-- The files are read once, when the server starts. The outcome is in the logs. Nothing watches a kernel after it was chosen, and the choice is not kept: the next load of the model starts again.
+- The files are read once, when the server starts. The outcome is in the logs, but not why a kernel was rejected at its first comparison. Nothing watches a kernel after it was chosen, and the choice is not kept: the next load of the model starts again.
 - No kernel faster than the built-in ones is known yet, so expect a tuning to change nothing.
 
 ### Sessions, Cancellation & Admission
