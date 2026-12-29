@@ -729,11 +729,16 @@ impl ModelManager {
             return Err(unsupported());
         }
         let _permit = self.try_acquire_admission()?;
+        // It may wait for another model to load.
+        let (manager, wanted) = (Arc::clone(self), model_ref.clone());
+        let is_checkpoint = on_blocking_thread(move || {
+            manager.with_loaded(&wanted, |entry| {
+                entry.last_used_at = unix_timestamp_secs();
+                entry.checkpoint.is_some()
+            })
+        });
         // A loaded checkpoint answers without its files.
-        if self.with_loaded(&model_ref, |entry| {
-            entry.last_used_at = unix_timestamp_secs();
-            entry.checkpoint.is_some()
-        })? {
+        if is_checkpoint.await? {
             return Err(unsupported());
         }
 
@@ -810,5 +815,38 @@ fn generate_with_fixture(
             let _ = session.close();
             Err(ApiError::from_runtime_error(err))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    /// On a runtime of one thread, a request that waited for the lock on it
+    /// would stop everything else.
+    #[tokio::test]
+    async fn embeddings_wait_for_a_load_without_stopping_the_server() {
+        let manager = ModelManager::new(ServerConfig::default());
+        let (locked, is_locked) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let loading = std::thread::spawn({
+            let manager = Arc::clone(&manager);
+            move || {
+                let _loading = manager.loading.lock().unwrap();
+                locked.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).is_ok()
+            }
+        });
+        is_locked.recv().unwrap();
+        let embeddings =
+            tokio::spawn(async move { manager.embed(FIXTURE_MODEL, &["hi".to_string()]).await });
+        // The request goes first, up to its wait.
+        tokio::task::yield_now().await;
+        let _ = release.send(());
+        assert!(loading.join().unwrap(), "the request stopped the server");
+        assert_eq!(embeddings.await.unwrap().unwrap().0.len(), 1);
     }
 }
