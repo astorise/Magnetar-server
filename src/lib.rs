@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod auth;
 pub mod config;
+pub mod device;
 pub mod error;
 pub mod model_manager;
 pub mod openai;

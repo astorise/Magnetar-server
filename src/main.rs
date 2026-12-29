@@ -16,6 +16,16 @@ async fn main() {
         .init();
 
     let config = ServerConfig::parse();
+    // A server on another device than the one asked for would only be noticed
+    // by its speed.
+    if let Err(err) = config.device.provider() {
+        eprintln!(
+            "magnetar-server cannot use {}: {}",
+            config.device.description(),
+            err.message
+        );
+        std::process::exit(1);
+    }
     let addr = SocketAddr::new(config.host, config.port);
     let manager = ModelManager::new(config);
     let app = build_router(manager);

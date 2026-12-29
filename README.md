@@ -16,6 +16,7 @@ cargo run --release
 | `--port` | `MAGNETAR_PORT` | `11434` | Listen port |
 | `--api-key` | `MAGNETAR_API_KEY` | *(none)* | Optional Bearer token for `/v1/*` and `/api/*` |
 | `--model-dir` | `MAGNETAR_MODEL_DIR` | *(none)* | Directory of checkpoints to serve, one per subdirectory (see [Serving a checkpoint](#serving-a-checkpoint)) |
+| `--device` | `MAGNETAR_DEVICE` | `cpu` | Where checkpoints run: `cpu`, or `cuda` in a build that has it (see [Running on an NVIDIA GPU](#running-on-an-nvidia-gpu)) |
 | `--default-model` | `MAGNETAR_DEFAULT_MODEL` | *(none)* | Pre-load a model at startup (e.g. `qwen-test`), before the server listens |
 | `--cors-origins` | `MAGNETAR_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `--max-concurrent-requests` | `MAGNETAR_MAX_CONCURRENT_REQUESTS` | *(unbounded)* | Max concurrent inference requests before `429` (`rate_limit_error` / `admission_limit_exceeded`) |
@@ -52,11 +53,22 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 - The first request that names a checkpoint loads it, as `POST /api/models/load` does. It then stays in memory until `POST /api/models/unload`: later requests read nothing from disk.
 - Loading ends with the generation of one token, so that a checkpoint reported as loaded can answer. One that is incomplete, malformed or of an unsupported architecture is refused with a `400`. The bundled Model Component runs the Qwen2, Qwen2-MoE, Qwen3.5 and Qwen4-exp families; `Qwen2.5-0.5B-Instruct` is the one tried so far.
 - The operator vouches for the content of `--model-dir`: every checkpoint in it is trusted. A request can only name a direct subdirectory.
-- A checkpoint runs on the optimized CPU Provider, on every hardware thread (`MAGNETAR_CPU_THREADS` sets another number). On four cloud cores, `Qwen2.5-0.5B-Instruct` takes about 7 s to load, 1.5 GB of memory and 30 ms per token.
+- Without `--device cuda`, a checkpoint runs on the optimized CPU Provider, on every hardware thread (`MAGNETAR_CPU_THREADS` sets another number). On four cloud cores, `Qwen2.5-0.5B-Instruct` takes about 7 s to load, 1.5 GB of memory and 30 ms per token.
 - A model runs one generation at a time, in the order of the requests; the others wait. `--max-concurrent-requests` bounds how many.
 - `max_tokens` (512 when absent), `temperature`, `top_p`, `seed` and `stop` are followed. The answer is greedy when `temperature` is absent or `0`; otherwise it changes from one request to the next unless `seed` is set. The other defaults of `generation_config.json` are not applied, only its end tokens.
 - `/v1/embeddings` refuses a checkpoint: the Runtime computes no embeddings.
 - Known defect: a character that spans several tokens, as many emoji do, is received as `�`. The fix belongs to the Runtime.
+
+### Running on an NVIDIA GPU
+
+```bash
+cargo run --release --features cuda -- --model-dir ~/models --device cuda
+```
+
+- The build needs no CUDA files. Running needs an NVIDIA driver, and `libnvrtc` of the CUDA 13 toolkit, which compiles the GPU's kernels when a model is loaded.
+- The server refuses to start when it can use no GPU: it never falls back to the CPU.
+- Every checkpoint runs on the first GPU that the driver shows; `CUDA_VISIBLE_DEVICES` chooses another. `qwen-test` stays on the CPU.
+- The published binaries and the Docker image are built without this feature.
 
 ### Sessions, Cancellation & Admission
 

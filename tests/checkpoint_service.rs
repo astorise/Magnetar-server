@@ -3,6 +3,7 @@
 //! and with made-up weights, on the CPU Provider. They prove the serving
 //! path, not the quality or the speed of a real model.
 
+use clap::ValueEnum as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,6 +14,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use magnetar_server::build_router;
 use magnetar_server::config::ServerConfig;
+use magnetar_server::device::Device;
 use magnetar_server::model_manager::ModelManager;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -44,9 +46,17 @@ impl ModelDir {
     fn app(&self) -> Router {
         build_router(ModelManager::new(ServerConfig {
             model_dir: Some(self.0.clone()),
+            device: device(),
             ..ServerConfig::default()
         }))
     }
+}
+
+/// The device of `MAGNETAR_TEST_DEVICE`, as `--device` reads it, or the CPU.
+fn device() -> Device {
+    std::env::var("MAGNETAR_TEST_DEVICE").map_or(Device::Cpu, |name| {
+        Device::from_str(&name, false).expect("a device of this build")
+    })
 }
 
 impl Drop for ModelDir {
@@ -247,7 +257,7 @@ async fn a_loaded_checkpoint_answers_without_its_files() {
     let dir = ModelDir::new("resident");
     let app = dir.app();
     let listed = status_of(&app, MODEL).await.expect("listed before loading");
-    assert_eq!(listed["provider"], "native-cpu");
+    assert_eq!(listed["provider"], device().provider_id());
     assert_eq!(listed["loaded"], false);
 
     let (status, body) = send(&app, request("/api/models/load", json!({"model": MODEL}))).await;
@@ -543,4 +553,23 @@ async fn what_a_checkpoint_cannot_do_is_refused() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let system = get(&app, "/api/system").await;
     assert_eq!(system["active_requests"], 0);
+}
+
+/// Never a silent return to the CPU. Proves nothing on a machine with a GPU.
+#[cfg(feature = "cuda")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_is_refused_without_the_gpu_it_was_to_run_on() {
+    if Device::Cuda.provider().is_ok() {
+        return;
+    }
+    let dir = ModelDir::new("no-gpu");
+    let app = build_router(ModelManager::new(ServerConfig {
+        model_dir: Some(dir.0.clone()),
+        device: Device::Cuda,
+        ..ServerConfig::default()
+    }));
+    let (status, body) = send(&app, request("/api/models/load", json!({"model": MODEL}))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "device_unavailable");
+    assert_eq!(status_of(&app, MODEL).await.unwrap()["loaded"], false);
 }

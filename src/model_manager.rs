@@ -14,6 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::config::ServerConfig;
+use crate::device::Device;
 use crate::error::ApiError;
 use crate::resident_model::{
     CheckpointRequest, Finished, ModelHandle, ResidentModel, StreamItem, StreamReceiver,
@@ -23,10 +24,8 @@ use crate::resident_model::{
 /// The built-in test model, always available.
 const FIXTURE_MODEL: &str = "qwen-test";
 
-/// What `/api/system` and the model lists call the CPU Providers: the Runtime
-/// runs the test model on the first, a checkpoint runs on the second.
+/// The Provider on which the Runtime runs the test model.
 const REFERENCE_CPU: &str = "reference-cpu";
-const NATIVE_CPU: &str = "native-cpu";
 
 pub(crate) const QWEN_COMPONENT_BYTES: &[u8] =
     include_bytes!("../fixtures/qwen-real.component.wasm");
@@ -190,19 +189,19 @@ struct ResidentEntry {
 }
 
 impl ResidentEntry {
-    fn info(&self, id: &str) -> ResidentModelInfo {
+    fn info(&self, id: &str, device: Device) -> ResidentModelInfo {
         ResidentModelInfo {
             loaded: true,
             loaded_at: Some(self.loaded_at),
             last_used_at: Some(self.last_used_at),
             active_requests: self.active_requests,
-            ..ResidentModelInfo::unloaded(id)
+            ..ResidentModelInfo::unloaded(id, device)
         }
     }
 }
 
 impl ResidentModelInfo {
-    fn unloaded(id: &str) -> Self {
+    fn unloaded(id: &str, device: Device) -> Self {
         Self {
             id: id.to_string(),
             loaded: false,
@@ -212,7 +211,7 @@ impl ResidentModelInfo {
             provider: if id == FIXTURE_MODEL {
                 REFERENCE_CPU
             } else {
-                NATIVE_CPU
+                device.provider_id()
             }
             .to_string(),
         }
@@ -319,7 +318,7 @@ impl ModelManager {
         let model_ref = parse_model_ref(model_id)?;
         self.with_loaded(&model_ref, |entry| {
             entry.last_used_at = unix_timestamp_secs();
-            entry.info(model_ref.as_str())
+            entry.info(model_ref.as_str(), self.config.device)
         })
     }
 
@@ -341,7 +340,7 @@ impl ModelManager {
         let checkpoint = match self.checkpoint_directory(model_ref) {
             Some(directory) => {
                 let started = Instant::now();
-                let checkpoint = ResidentModel::load(directory)?;
+                let checkpoint = ResidentModel::load(directory, self.config.device)?;
                 tracing::info!(model = %model_ref, seconds = started.elapsed().as_secs_f32(), "checkpoint loaded");
                 Some(checkpoint)
             }
@@ -432,14 +431,18 @@ impl ModelManager {
         if let Some(checkpoint) = removed.and_then(|entry| entry.checkpoint) {
             checkpoint.unload()?;
         }
-        Ok(ResidentModelInfo::unloaded(model_id))
+        Ok(ResidentModelInfo::unloaded(model_id, self.config.device))
     }
 
     /// The loaded models, then those that can be loaded.
     pub fn list_models(&self) -> Vec<ResidentModelInfo> {
+        let device = self.config.device;
         let mut models: Vec<_> = self
             .lock_models()
-            .map(|models| models.iter().map(|(id, entry)| entry.info(id)).collect())
+            .map(|models| {
+                let info = |(id, entry): (&String, &ResidentEntry)| entry.info(id, device);
+                models.iter().map(info).collect()
+            })
             .unwrap_or_default();
         let on_disk = self
             .config
@@ -454,7 +457,7 @@ impl ModelManager {
         available.sort();
         for id in available {
             if !models.iter().any(|model| model.id == id) {
-                models.push(ResidentModelInfo::unloaded(&id));
+                models.push(ResidentModelInfo::unloaded(&id, device));
             }
         }
         models
@@ -476,13 +479,16 @@ impl ModelManager {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             uptime_secs: self.started_at.elapsed().as_secs(),
-            providers: [NATIVE_CPU, REFERENCE_CPU]
-                .map(|id| ProviderStatus {
-                    id: id.to_string(),
-                    available: true,
-                    device: format!("cpu ({})", std::env::consts::ARCH),
-                })
-                .into(),
+            providers: [
+                (self.config.device.provider_id(), self.config.device),
+                (REFERENCE_CPU, Device::Cpu),
+            ]
+            .map(|(id, device)| ProviderStatus {
+                id: id.to_string(),
+                available: true,
+                device: device.description(),
+            })
+            .into(),
             loaded_models,
             active_requests: self.active_requests.load(Ordering::Relaxed),
             total_requests: self.total_requests.load(Ordering::Relaxed),

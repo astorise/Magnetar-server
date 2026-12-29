@@ -2,6 +2,8 @@ use clap::Parser;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
+use crate::device::Device;
+
 /// Command-line and environment configuration for `magnetar-server`.
 #[derive(Clone, Debug, Parser)]
 #[command(
@@ -26,6 +28,10 @@ pub struct ServerConfig {
     /// is the model id. Every checkpoint in it is trusted.
     #[arg(long, env = "MAGNETAR_MODEL_DIR")]
     pub model_dir: Option<PathBuf>,
+
+    /// Where the checkpoints run. `cuda` needs a build with `--features cuda`.
+    #[arg(long, env = "MAGNETAR_DEVICE", value_enum, default_value_t)]
+    pub device: Device,
 
     /// Optional default model reference to pre-load at startup (e.g. "qwen-test").
     #[arg(long, env = "MAGNETAR_DEFAULT_MODEL")]
@@ -66,6 +72,7 @@ impl Default for ServerConfig {
             port: 11434,
             api_key: None,
             model_dir: None,
+            device: Device::default(),
             default_model: None,
             cors_origins: None,
             idle_timeout_secs: None,

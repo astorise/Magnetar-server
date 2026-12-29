@@ -14,7 +14,6 @@ use magnetar_loader_huggingface::{
     HuggingFaceChatTemplateFormatter, HuggingFaceIngestor, HuggingFaceTokenizer,
     parse_tokenizer_config,
 };
-use magnetar_provider_cpu::native::NativeCpuProvider;
 use magnetar_runtime::model::ModelTrustStore;
 use magnetar_runtime::production_model_ingestion::{
     ProductionModelArtifactIngestor, ProductionModelSource,
@@ -29,6 +28,7 @@ use magnetar_runtime::{
 use serde::Deserialize;
 use tokio::sync::mpsc;
 
+use crate::device::Device;
 use crate::error::ApiError;
 use crate::model_manager::{Claim, QWEN_COMPONENT_BYTES, QWEN_COMPONENT_MANIFEST_BYTES};
 
@@ -91,14 +91,15 @@ pub fn model_failed() -> ApiError {
 }
 
 impl ResidentModel {
-    /// Loads the checkpoint in `directory`. Blocks until it is loaded.
-    pub fn load(directory: PathBuf) -> Result<Self, ApiError> {
+    /// Loads the checkpoint in `directory` on `device`. Blocks until it is
+    /// loaded.
+    pub fn load(directory: PathBuf, device: Device) -> Result<Self, ApiError> {
         let (jobs, queue) = jobs::channel();
         let (ready, loaded) = jobs::channel();
         let thread = std::thread::Builder::new()
             .name("magnetar-model".into())
             .spawn(move || {
-                let checkpoint = match Checkpoint::load(&directory) {
+                let checkpoint = match Checkpoint::load(&directory, device) {
                     Ok(checkpoint) => checkpoint,
                     Err(err) => {
                         let _ = ready.send(Err(err));
@@ -203,7 +204,7 @@ impl Checkpoint {
     /// Loads the Hugging Face checkpoint in `directory`, which the operator
     /// authorized with `--model-dir`: that is what makes its digest trusted.
     /// The Runtime still checks the artifact, its shapes and its digests.
-    fn load(directory: &Path) -> Result<Self, ApiError> {
+    fn load(directory: &Path, device: Device) -> Result<Self, ApiError> {
         let source = ProductionModelSource::authorized_local_bundle(
             ModelArtifactSource::LocalPath(directory.to_path_buf()),
             directory.to_path_buf(),
@@ -306,7 +307,7 @@ impl Checkpoint {
             fixture,
             ingested.payload_source.as_ref(),
             trust,
-            Arc::new(NativeCpuProvider::new()),
+            device.provider()?,
             Some(component.digest),
             ProductionLoadOptions::default(),
         )
