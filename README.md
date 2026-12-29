@@ -65,7 +65,8 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 cargo run --release --features cuda -- --model-dir ~/models --device cuda
 ```
 
-- The build needs no CUDA files. Running needs an NVIDIA driver, and `libnvrtc` of the CUDA 13 toolkit, which compiles the GPU's kernels when a model is loaded.
+- The build needs no CUDA files. Running needs an NVIDIA driver, and `libnvrtc` of the CUDA 13 toolkit, which compiles the GPU's kernels when the server starts.
+- On an RTX 3060, `Qwen2.5-0.5B-Instruct` takes 4 ms per token and 1.4 GB of GPU memory, given back when it is unloaded. The server takes about 20 s to start, 35 s the first time on a machine, and the model 11 s to load.
 - The server refuses to start when it can use no GPU: it never falls back to the CPU.
 - Every checkpoint runs on the first GPU that the driver shows; `CUDA_VISIBLE_DEVICES` chooses another. `qwen-test` stays on the CPU.
 - The published binaries and the Docker image are built without this feature.
