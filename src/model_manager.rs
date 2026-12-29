@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -6,8 +6,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use magnetar_runtime::output_constraints::{self, OutputConstraint};
 use magnetar_runtime::{
-    ChatMessage, FirstNativeChatSession, GenerationParameters, ModelRef, PromptInput, Provider,
-    register_qwen_component_artifact,
+    ChatMessage, FirstNativeChatSession, GenerationParameters, InferenceSessionId, ModelRef,
+    PromptInput, Provider, register_qwen_component_artifact,
 };
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -37,8 +37,9 @@ pub(crate) const QWEN_COMPONENT_MANIFEST_BYTES: &[u8] =
 /// first-native success path (`run_success_path_with_prompt`).
 const MAX_NEW_TOKENS: usize = 4;
 
-/// How many cancelled runtime session ids `/api/system` remembers.
-const MAX_REMEMBERED_CANCELLATIONS: usize = 32;
+/// How many cancelled session ids, and how many generations, `/api/system`
+/// remembers.
+const MAX_REMEMBERED_SESSIONS: usize = 32;
 
 fn ensure_qwen_component_registered() {
     register_qwen_component_artifact(
@@ -83,6 +84,19 @@ pub struct SystemInfo {
     pub total_requests: u64,
     pub cancelled_requests: u64,
     pub cancelled_session_ids: Vec<String>,
+    /// The last generations on checkpoints, the latest one last.
+    pub recent_generations: Vec<GenerationRecord>,
+}
+
+/// Which Runtime session answered a request to a checkpoint.
+#[derive(Clone, Debug, Serialize)]
+pub struct GenerationRecord {
+    /// The id that the client was given.
+    pub session_id: String,
+    /// Unique in this process, whatever the model.
+    pub runtime_session_id: String,
+    /// Whether the generation stopped because the client had left.
+    pub cancelled: bool,
 }
 
 /// Builds the generation parameters for one turn. Without a constraint these
@@ -182,6 +196,7 @@ impl TurnRequest {
 
 /// The outcome of a non-streaming generation.
 pub struct Completion {
+    pub session_id: String,
     pub text: String,
     pub finished: Finished,
 }
@@ -224,8 +239,11 @@ impl ResidentModelInfo {
     }
 }
 
-/// A streaming generation in flight: the runtime session id it executes
-/// through, the event receiver, and the delivery-confirmation channel.
+/// A streaming generation in flight: its session id, the event receiver, and
+/// the delivery-confirmation channel. The id is the Runtime's for the test
+/// model. A checkpoint may answer other requests first, and the Runtime opens
+/// the session only then: the id is the server's, and a [`GenerationRecord`]
+/// has both.
 /// The `decision` sender is held by the HTTP response stream: it is sent
 /// only once the consumer has polled every event (clean completion), and
 /// dropping the body early drops it, signalling client disconnect.
@@ -253,16 +271,36 @@ impl Drop for RequestAccounting {
 /// while the Runtime still works for it.
 pub struct Claim {
     model_id: String,
+    /// The server's name for the request's session.
+    session_id: String,
     accounting: RequestAccounting,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Claim {
+    /// Attributes the request to the Runtime session that answered it.
+    pub(crate) fn answered_in(&self, session: &InferenceSessionId, cancelled: bool) {
+        let record = GenerationRecord {
+            session_id: self.session_id.clone(),
+            runtime_session_id: session.to_string(),
+            cancelled,
+        };
+        tracing::info!(
+            session_id = %record.session_id,
+            runtime_session_id = %record.runtime_session_id,
+            cancelled,
+            model = %self.model_id,
+            "generation ended"
+        );
+        remember(&self.accounting.manager.recent_generations, record);
+    }
+
     /// The claim of a request that no [`ModelManager`] admitted.
     #[cfg(test)]
     pub(crate) fn unmanaged() -> Self {
         Self {
             model_id: FIXTURE_MODEL.to_string(),
+            session_id: String::new(),
             accounting: ModelManager::new(ServerConfig::default()).begin_request(),
             _permit: None,
         }
@@ -278,6 +316,20 @@ impl Drop for Claim {
             entry.last_used_at = unix_timestamp_secs();
         }
     }
+}
+
+/// Adds `item`, dropping the oldest one beyond [`MAX_REMEMBERED_SESSIONS`].
+fn remember<T>(items: &Mutex<VecDeque<T>>, item: T) {
+    let mut items = items.lock().unwrap_or_else(PoisonError::into_inner);
+    if items.len() == MAX_REMEMBERED_SESSIONS {
+        items.pop_front();
+    }
+    items.push_back(item);
+}
+
+fn remembered<T: Clone>(items: &Mutex<VecDeque<T>>) -> Vec<T> {
+    let items = items.lock().unwrap_or_else(PoisonError::into_inner);
+    items.iter().cloned().collect()
 }
 
 fn parse_model_ref(model_id: &str) -> Result<ModelRef, ApiError> {
@@ -298,7 +350,8 @@ pub struct ModelManager {
     active_requests: AtomicU64,
     admission: Option<Arc<Semaphore>>,
     cancelled_requests: AtomicU64,
-    cancelled_session_ids: Mutex<Vec<String>>,
+    cancelled_session_ids: Mutex<VecDeque<String>>,
+    recent_generations: Mutex<VecDeque<GenerationRecord>>,
 }
 
 /// The checkpoint a reference names: a direct child of the model directory. A
@@ -342,7 +395,8 @@ impl ModelManager {
             active_requests: AtomicU64::new(0),
             admission,
             cancelled_requests: AtomicU64::new(0),
-            cancelled_session_ids: Mutex::new(Vec::new()),
+            cancelled_session_ids: Mutex::default(),
+            recent_generations: Mutex::default(),
         });
         if let Some(default_model) = config.default_model
             && let Err(err) = manager.load_model(&default_model)
@@ -437,6 +491,7 @@ impl ModelManager {
             })?;
             let claim = Claim {
                 model_id: model_ref.as_str().to_string(),
+                session_id: Uuid::new_v4().to_string(),
                 accounting,
                 _permit: permit,
             };
@@ -509,11 +564,6 @@ impl ModelManager {
 
     pub fn system_info(&self) -> SystemInfo {
         let loaded_models = self.models.lock().map(|m| m.len()).unwrap_or(0);
-        let cancelled_session_ids = self
-            .cancelled_session_ids
-            .lock()
-            .map(|ids| ids.clone())
-            .unwrap_or_default();
         SystemInfo {
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             os: std::env::consts::OS.to_string(),
@@ -533,7 +583,8 @@ impl ModelManager {
             active_requests: self.active_requests.load(Ordering::Relaxed),
             total_requests: self.total_requests.load(Ordering::Relaxed),
             cancelled_requests: self.cancelled_requests.load(Ordering::Relaxed),
-            cancelled_session_ids,
+            cancelled_session_ids: remembered(&self.cancelled_session_ids),
+            recent_generations: remembered(&self.recent_generations),
         }
     }
 
@@ -587,13 +638,7 @@ impl ModelManager {
     /// Records a runtime session cancelled after its HTTP client disconnected.
     fn record_cancellation(&self, session_id: &str) {
         self.cancelled_requests.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut guard) = self.cancelled_session_ids.lock() {
-            guard.push(session_id.to_string());
-            if guard.len() > MAX_REMEMBERED_CANCELLATIONS {
-                let excess = guard.len() - MAX_REMEMBERED_CANCELLATIONS;
-                guard.drain(0..excess);
-            }
-        }
+        remember(&self.cancelled_session_ids, session_id.to_string());
     }
 
     /// Executes a non-streaming generation. A constraint makes every emitted
@@ -616,12 +661,19 @@ impl ModelManager {
             .await;
         };
         let request = request.for_checkpoint(&checkpoint, parameters)?;
+        let session_id = claim.session_id.clone();
         let mut events = checkpoint.submit(request, claim)?;
         let mut text = String::new();
         while let Some(event) = events.recv().await {
             match event? {
                 StreamItem::Text(piece) => text.push_str(&piece),
-                StreamItem::Finished(finished) => return Ok(Completion { text, finished }),
+                StreamItem::Finished(finished) => {
+                    return Ok(Completion {
+                        session_id,
+                        text,
+                        finished,
+                    });
+                }
             }
         }
         Err(model_failed())
@@ -646,9 +698,7 @@ impl ModelManager {
         let manager = Arc::clone(self);
         if let Some(checkpoint) = checkpoint {
             let request = request.for_checkpoint(&checkpoint, parameters)?;
-            // The Runtime opens and closes its own session inside the call,
-            // without naming it: this id is the server's.
-            let session_id = Uuid::new_v4().to_string();
+            let session_id = claim.session_id.clone();
             let rx = checkpoint.submit(request, claim)?;
             tracing::info!(%session_id, model = %model_key, "streaming generation queued");
             tokio::spawn({
@@ -852,6 +902,7 @@ fn generate_with_fixture(
                 tracing::warn!(%session_id, error = ?err, "failed to close runtime session");
             }
             Ok(Completion {
+                session_id,
                 finished: fixture_finished(&prompt, &generated.text),
                 text: generated.text,
             })
