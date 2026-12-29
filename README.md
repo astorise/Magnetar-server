@@ -15,7 +15,8 @@ cargo run --release
 | `--host` | `MAGNETAR_HOST` | `127.0.0.1` | Bind address |
 | `--port` | `MAGNETAR_PORT` | `11434` | Listen port |
 | `--api-key` | `MAGNETAR_API_KEY` | *(none)* | Optional Bearer token for `/v1/*` and `/api/*` |
-| `--default-model` | `MAGNETAR_DEFAULT_MODEL` | *(none)* | Pre-load a model at startup (e.g. `qwen-test`) |
+| `--model-dir` | `MAGNETAR_MODEL_DIR` | *(none)* | Directory of checkpoints to serve, one per subdirectory (see [Serving a checkpoint](#serving-a-checkpoint)) |
+| `--default-model` | `MAGNETAR_DEFAULT_MODEL` | *(none)* | Pre-load a model at startup (e.g. `qwen-test`), before the server listens |
 | `--cors-origins` | `MAGNETAR_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `--max-concurrent-requests` | `MAGNETAR_MAX_CONCURRENT_REQUESTS` | *(unbounded)* | Max concurrent inference requests before `429` (`rate_limit_error` / `admission_limit_exceeded`) |
 
@@ -36,10 +37,31 @@ curl -N http://127.0.0.1:11434/v1/chat/completions \
   -d '{"model":"qwen-test","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
 
+### Serving a checkpoint
+
+`qwen-test` is a built-in test model: it answers any prompt with a few letters. To serve a real model, put its Hugging Face files (`config.json`, `tokenizer.json`, `tokenizer_config.json`, `*.safetensors`, and `generation_config.json` or `chat_template.jinja` when it has them) in a subdirectory of `--model-dir`. The name of the subdirectory is the model id.
+
+```bash
+cargo run --release -- --model-dir ~/models   # holds ~/models/qwen2.5-0.5b-instruct/
+
+curl http://127.0.0.1:11434/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen2.5-0.5b-instruct","messages":[{"role":"user","content":"Hello!"}],"temperature":0.7}'
+```
+
+- The first request that names a checkpoint loads it, as `POST /api/models/load` does. It then stays in memory until `POST /api/models/unload`: later requests read nothing from disk.
+- Loading ends with the generation of one token, so that a checkpoint reported as loaded can answer. One that is incomplete, malformed or of an unsupported architecture is refused with a `400`. The bundled Model Component runs the Qwen2, Qwen2-MoE, Qwen3.5 and Qwen4-exp families; `Qwen2.5-0.5B-Instruct` is the one tried so far.
+- The operator vouches for the content of `--model-dir`: every checkpoint in it is trusted. A request can only name a direct subdirectory.
+- A checkpoint runs on the reference CPU Provider, which favours correctness over speed. On four cloud cores, `Qwen2.5-0.5B-Instruct` takes about 13 s to load, 5 GB of memory and 2.5 s per token.
+- A model runs one generation at a time, in the order of the requests; the others wait. `--max-concurrent-requests` bounds how many.
+- `max_tokens` (512 when absent), `temperature`, `top_p`, `seed` and `stop` are followed. The answer is greedy when `temperature` is absent or `0`; otherwise it changes from one request to the next unless `seed` is set. The other defaults of `generation_config.json` are not applied, only its end tokens.
+- `/v1/embeddings` refuses a checkpoint: the Runtime computes no embeddings.
+- Known defect: a character that spans several tokens, as many emoji do, is received as `�`. The fix belongs to the Runtime.
+
 ### Sessions, Cancellation & Admission
 
-- Every inference request executes through its own `magnetar-runtime` session. Streaming responses carry that session id in the `x-magnetar-session-id` header, and lifecycle events are logged with it.
-- Dropping a streaming connection mid-generation cancels that runtime session. Cancellations are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`.
+- Every inference request executes through its own `magnetar-runtime` session. Streaming responses carry that session id in the `x-magnetar-session-id` header, and lifecycle events are logged with it. For a checkpoint, whose session the Runtime does not name, the server makes the id.
+- Dropping a streaming connection mid-generation cancels that runtime session; a checkpoint stops at its next token, and does so for a non-streaming request too. Cancellations are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`.
 - With `--max-concurrent-requests N`, inference requests beyond `N` in flight are rejected with HTTP `429` and an OpenAI error envelope.
 
 ### Output constraints
@@ -60,9 +82,11 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 
 - Regex supports literals, `[...]` classes with ranges and `\d \w \s`, alternation, groups, `?`, `*`, `+` and `{m,n}`. JSON Schema supports `object`, `string`, `integer`, `number`, `boolean`, `null`, `array` (single `items`), and `enum`/`const`. Anything else (for example `.` or a schema `pattern`) returns `400` with code `unsupported_output_constraint`; a malformed grammar returns `400` with `invalid_output_constraint`. A constrained request never falls back to unconstrained output.
 - `response_format` types other than `text` and `json_schema`, and setting both `response_format` and `regex`, return `400`.
-- Limitation: the Qwen fixture generates at most 4 new tokens per turn, and the server does not check that the output reached an accepting state. A grammar that cannot complete within that budget returns the prefix produced, with `finish_reason: "stop"`.
+- Limitation: `qwen-test` generates at most 4 new tokens per turn, and the server does not check that the output reached an accepting state. A grammar that cannot complete within that budget returns the prefix produced, with `finish_reason: "stop"`.
 
 ## Updating Magnetar
+
+`magnetar-runtime`, the Hugging Face loader, the safetensors format and the CPU Provider move together. Take the commits of the last three from `repositories.lock` in the Magnetar commit chosen for `magnetar-runtime`, and set each of them everywhere it appears in `Cargo.toml`, the `[patch]` sections included: those give the modules the same Magnetar crates as the server.
 
 `fixtures/qwen-real.component.wasm` is a copy of `magnetar-runtime/fixtures/components/qwen-real.component.wasm` at the pinned `magnetar-runtime` commit. A pin update takes the `.wasm` file and its `.magnetar-component.yaml` from the same commit: the Runtime accepts that one Component, by digest. With another one, loading `qwen-test` still answers `200`, but every generation fails with `DigestMismatch`.
 

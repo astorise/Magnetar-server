@@ -8,12 +8,14 @@ use axum::http::{HeaderName, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
+use magnetar_runtime::ChatMessage;
 use magnetar_runtime::output_constraints::OutputConstraint;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::ApiError;
-use crate::model_manager::ModelManager;
+use crate::model_manager::{ModelManager, TurnPrompt, TurnRequest};
+use crate::resident_model::{StreamItem, StreamReceiver, model_failed};
 
 /// Response header carrying the runtime session id a stream executes through.
 const SESSION_ID_HEADER: HeaderName = HeaderName::from_static("x-magnetar-session-id");
@@ -93,6 +95,10 @@ pub struct ChatCompletionRequest {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub stop: Option<StopSequences>,
+    #[serde(default)]
+    pub seed: Option<u64>,
     /// OpenAI `response_format`: `{"type":"text"}` (default) or
     /// `{"type":"json_schema","json_schema":{"schema":{...}}}`.
     #[serde(default)]
@@ -101,6 +107,39 @@ pub struct ChatCompletionRequest {
     /// match. Mutually exclusive with a `json_schema` response format.
     #[serde(default)]
     pub regex: Option<String>,
+}
+
+/// OpenAI `stop`: one sequence or several.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum StopSequences {
+    One(String),
+    Several(Vec<String>),
+}
+
+impl StopSequences {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(stop) => vec![stop],
+            Self::Several(stops) => stops,
+        }
+    }
+}
+
+fn check_limits(max_tokens: Option<usize>, stop: &[String]) -> Result<(), ApiError> {
+    if max_tokens == Some(0) {
+        return Err(ApiError::bad_request(
+            "invalid_max_tokens",
+            "field 'max_tokens' must be at least 1",
+        ));
+    }
+    if stop.iter().any(String::is_empty) {
+        return Err(ApiError::bad_request(
+            "empty_stop",
+            "field 'stop' must not hold an empty sequence",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -221,17 +260,6 @@ struct ChatCompletionChunk {
     choices: Vec<ChatChunkChoice>,
 }
 
-fn format_chat_prompt(messages: &[ChatMessagePayload]) -> String {
-    let mut prompt = String::new();
-    for msg in messages {
-        prompt.push_str(&msg.role);
-        prompt.push_str(": ");
-        prompt.push_str(&msg.content);
-        prompt.push('\n');
-    }
-    prompt
-}
-
 pub async fn chat_completions(
     State(manager): State<Arc<ModelManager>>,
     Json(req): Json<ChatCompletionRequest>,
@@ -242,16 +270,28 @@ pub async fn chat_completions(
             "field 'messages' must contain at least one message",
         ));
     }
-    let _ = (req.temperature, req.top_p, req.max_tokens);
     let constraint = requested_output_constraint(&req)?;
-    let prompt = format_chat_prompt(&req.messages);
+    let stop = req.stop.map(StopSequences::into_vec).unwrap_or_default();
+    check_limits(req.max_tokens, &stop)?;
+    let turn = TurnRequest {
+        prompt: TurnPrompt::Chat(
+            req.messages
+                .into_iter()
+                .map(|message| ChatMessage::new(message.role, message.content))
+                .collect(),
+        ),
+        max_tokens: req.max_tokens,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        seed: req.seed,
+        stop,
+        constraint,
+    };
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = now_unix();
 
     if req.stream {
-        let stream = manager
-            .generate_stream(&req.model, &prompt, constraint)
-            .await?;
+        let stream = manager.generate_stream(&req.model, turn).await?;
         let session_id = stream.session_id.clone();
         let mut rx = stream.rx;
         let model = req.model.clone();
@@ -262,9 +302,13 @@ pub async fn chat_completions(
             stream.decision,
             move |tx| async move {
                 let mut first = true;
-                while let Some(item) = rx.recv().await {
-                    match item {
-                        Ok(token) => {
+                let finish_reason = loop {
+                    let Some(event) = next_event(&mut rx, &tx).await else {
+                        return;
+                    };
+                    match event {
+                        Ok(StreamItem::Finished(finished)) => break finished.reason,
+                        Ok(StreamItem::Text(token)) => {
                             let chunk = ChatCompletionChunk {
                                 id: tx.id.clone(),
                                 object: "chat.completion.chunk",
@@ -306,7 +350,7 @@ pub async fn chat_completions(
                             return;
                         }
                     }
-                }
+                };
                 let final_chunk = ChatCompletionChunk {
                     id: tx.id.clone(),
                     object: "chat.completion.chunk",
@@ -318,7 +362,7 @@ pub async fn chat_completions(
                             role: None,
                             content: None,
                         },
-                        finish_reason: Some("stop"),
+                        finish_reason: Some(finish_reason),
                     }],
                 };
                 if let Ok(json) = serde_json::to_string(&final_chunk)
@@ -348,8 +392,7 @@ pub async fn chat_completions(
         );
         Ok(response)
     } else {
-        let (text, prompt_tokens, completion_tokens) =
-            manager.generate(&req.model, &prompt, constraint).await?;
+        let completion = manager.generate(&req.model, turn).await?;
         let response = ChatCompletionResponse {
             id: completion_id,
             object: "chat.completion",
@@ -359,14 +402,15 @@ pub async fn chat_completions(
                 index: 0,
                 message: ChatMessagePayload {
                     role: "assistant".to_string(),
-                    content: text,
+                    content: completion.text,
                 },
-                finish_reason: "stop",
+                finish_reason: completion.finished.reason,
             }],
             usage: UsageStats {
-                prompt_tokens,
-                completion_tokens,
-                total_tokens: prompt_tokens + completion_tokens,
+                prompt_tokens: completion.finished.prompt_tokens,
+                completion_tokens: completion.finished.completion_tokens,
+                total_tokens: completion.finished.prompt_tokens
+                    + completion.finished.completion_tokens,
             },
         };
         Ok(Json(response).into_response())
@@ -381,6 +425,16 @@ pub struct CompletionRequest {
     pub prompt: String,
     #[serde(default)]
     pub stream: bool,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub stop: Option<StopSequences>,
+    #[serde(default)]
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -406,11 +460,20 @@ pub async fn completions(
 ) -> Result<Response, ApiError> {
     let completion_id = format!("cmpl-{}", Uuid::new_v4().simple());
     let created = now_unix();
+    let stop = req.stop.map(StopSequences::into_vec).unwrap_or_default();
+    check_limits(req.max_tokens, &stop)?;
+    let turn = TurnRequest {
+        prompt: TurnPrompt::Text(req.prompt),
+        max_tokens: req.max_tokens,
+        temperature: req.temperature,
+        top_p: req.top_p,
+        seed: req.seed,
+        stop,
+        constraint: None,
+    };
 
     if req.stream {
-        let stream = manager
-            .generate_stream(&req.model, &req.prompt, None)
-            .await?;
+        let stream = manager.generate_stream(&req.model, turn).await?;
         let session_id = stream.session_id.clone();
         let mut rx = stream.rx;
         let model = req.model.clone();
@@ -420,18 +483,27 @@ pub async fn completions(
             model,
             stream.decision,
             move |tx| async move {
-                while let Some(item) = rx.recv().await {
-                    match item {
-                        Ok(token) => {
+                loop {
+                    let Some(event) = next_event(&mut rx, &tx).await else {
+                        return;
+                    };
+                    match event {
+                        Ok(item) => {
+                            let (text, finish_reason) = match item {
+                                StreamItem::Text(text) => (text, None),
+                                StreamItem::Finished(finished) => {
+                                    (String::new(), Some(finished.reason))
+                                }
+                            };
                             let chunk = serde_json::json!({
                                 "id": tx.id,
                                 "object": "text_completion",
                                 "created": tx.created,
                                 "model": tx.model,
                                 "choices": [{
-                                    "text": token,
+                                    "text": text,
                                     "index": 0,
-                                    "finish_reason": null
+                                    "finish_reason": finish_reason
                                 }]
                             });
                             if tx
@@ -441,6 +513,9 @@ pub async fn completions(
                                 .is_err()
                             {
                                 return;
+                            }
+                            if finish_reason.is_some() {
+                                break;
                             }
                         }
                         Err(err) => {
@@ -477,22 +552,22 @@ pub async fn completions(
         );
         Ok(response)
     } else {
-        let (text, prompt_tokens, completion_tokens) =
-            manager.generate(&req.model, &req.prompt, None).await?;
+        let completion = manager.generate(&req.model, turn).await?;
         let response = CompletionResponse {
             id: completion_id,
             object: "text_completion",
             created,
             model: req.model,
             choices: vec![CompletionChoice {
-                text,
+                text: completion.text,
                 index: 0,
-                finish_reason: "stop",
+                finish_reason: completion.finished.reason,
             }],
             usage: UsageStats {
-                prompt_tokens,
-                completion_tokens,
-                total_tokens: prompt_tokens + completion_tokens,
+                prompt_tokens: completion.finished.prompt_tokens,
+                completion_tokens: completion.finished.completion_tokens,
+                total_tokens: completion.finished.prompt_tokens
+                    + completion.finished.completion_tokens,
             },
         };
         Ok(Json(response).into_response())
@@ -577,6 +652,18 @@ struct StreamContext {
     created: u64,
     model: String,
     events: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+}
+
+/// The next event of a generation, or `None` once the client left: returning
+/// then drops the receiver, which stops the generation.
+async fn next_event(
+    rx: &mut StreamReceiver,
+    tx: &StreamContext,
+) -> Option<Result<StreamItem, ApiError>> {
+    tokio::select! {
+        event = rx.recv() => Some(event.unwrap_or_else(|| Err(model_failed()))),
+        () = tx.events.closed() => None,
+    }
 }
 
 fn async_stream<F, Fut>(

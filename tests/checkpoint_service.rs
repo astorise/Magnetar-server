@@ -1,0 +1,545 @@
+//! Service tests of checkpoints served from `--model-dir`
+//! (`serve-resident-checkpoints`): a complete Hugging Face checkpoint, tiny
+//! and with made-up weights, on the CPU Provider. They prove the serving
+//! path, not the quality or the speed of a real model.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use magnetar_server::build_router;
+use magnetar_server::config::ServerConfig;
+use magnetar_server::model_manager::ModelManager;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const MODEL: &str = "tiny-qwen2";
+const HIDDEN: usize = 8;
+const VOCABULARY: [&str; 16] = [
+    "<bos>", "<eos>", "hi", "h", "i", " ", "t", "e", "r", "wo", "ld", "!", "a", "b", "c", "d",
+];
+
+/// A model directory, removed with the value.
+struct ModelDir(PathBuf);
+
+impl ModelDir {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "magnetar-server-{name}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let dir = Self(root);
+        write_checkpoint(&dir.checkpoint());
+        dir
+    }
+
+    fn checkpoint(&self) -> PathBuf {
+        self.0.join(MODEL)
+    }
+
+    fn app(&self) -> Router {
+        build_router(ModelManager::new(ServerConfig {
+            model_dir: Some(self.0.clone()),
+            ..ServerConfig::default()
+        }))
+    }
+}
+
+impl Drop for ModelDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Writes a one-layer Qwen2 checkpoint whose tokenizer knows [`VOCABULARY`]
+/// and whose chat template is the content of the messages.
+fn write_checkpoint(directory: &Path) {
+    fs::create_dir_all(directory).unwrap();
+    let write = |name: &str, value: Value| {
+        fs::write(directory.join(name), value.to_string()).unwrap();
+    };
+    write(
+        "config.json",
+        json!({
+            "architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2",
+            "hidden_size": HIDDEN, "intermediate_size": HIDDEN, "num_hidden_layers": 1,
+            "num_attention_heads": 2, "num_key_value_heads": 2, "head_dim": HIDDEN / 2,
+            "vocab_size": VOCABULARY.len(), "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+            "tie_word_embeddings": false, "torch_dtype": "float32",
+            "bos_token_id": 0, "eos_token_id": 1
+        }),
+    );
+    let special = |id: usize| {
+        json!({"id": id, "content": VOCABULARY[id], "special": true, "single_word": false,
+               "lstrip": false, "rstrip": false, "normalized": false})
+    };
+    let vocabulary: serde_json::Map<_, _> = VOCABULARY
+        .iter()
+        .enumerate()
+        .map(|(id, token)| (token.to_string(), id.into()))
+        .collect();
+    write(
+        "tokenizer.json",
+        json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [special(0), special(1)],
+            "normalizer": null, "pre_tokenizer": null, "post_processor": null,
+            "decoder": {"type": "Fuse"},
+            "model": {"type": "WordLevel", "vocab": vocabulary, "unk_token": "h"}
+        }),
+    );
+    write(
+        "tokenizer_config.json",
+        json!({
+            "bos_token": "<bos>", "eos_token": "<eos>",
+            "chat_template": "{% for message in messages %}{{ message.content }}{% endfor %}"
+        }),
+    );
+
+    let square = vec![HIDDEN, HIDDEN];
+    let mut tensors = vec![
+        (
+            "model.embed_tokens.weight".to_string(),
+            vec![VOCABULARY.len(), HIDDEN],
+        ),
+        ("model.norm.weight".into(), vec![HIDDEN]),
+        ("lm_head.weight".into(), vec![VOCABULARY.len(), HIDDEN]),
+    ];
+    for norm in ["input_layernorm", "post_attention_layernorm"] {
+        tensors.push((format!("model.layers.0.{norm}.weight"), vec![HIDDEN]));
+    }
+    for projection in [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+    ] {
+        tensors.push((
+            format!("model.layers.0.{projection}.weight"),
+            square.clone(),
+        ));
+    }
+    let mut header = serde_json::Map::new();
+    let mut data: Vec<u8> = Vec::new();
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for (name, shape) in tensors {
+        let start = data.len();
+        for index in 0..shape.iter().product::<usize>() {
+            // Xorshift: fixed values in [-0.5, 0.5].
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // The special tokens score zero, so greedy text goes on.
+            let special = name == "lm_head.weight" && index < 2 * HIDDEN;
+            let value = if special {
+                0.0
+            } else {
+                (state % 1000) as f32 / 1000.0 - 0.5
+            };
+            data.extend(value.to_le_bytes());
+        }
+        header.insert(
+            name,
+            json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+        );
+    }
+    let header = Value::Object(header).to_string().into_bytes();
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend(header);
+    file.extend(data);
+    fs::write(directory.join("model.safetensors"), file).unwrap();
+}
+
+fn request(path: &str, body: Value) -> Request<Body> {
+    Request::post(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn chat_body(options: Value) -> Value {
+    let mut body = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
+    body.as_object_mut()
+        .unwrap()
+        .extend(options.as_object().unwrap().clone());
+    body
+}
+
+async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn chat(app: &Router, options: Value) -> (StatusCode, Value) {
+    send(app, request("/v1/chat/completions", chat_body(options))).await
+}
+
+fn text_of(completion: &Value) -> &str {
+    completion["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no text in {completion}"))
+}
+
+async fn get(app: &Router, path: &str) -> Value {
+    send(app, Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .1
+}
+
+async fn status_of(app: &Router, model: &str) -> Option<Value> {
+    get(app, "/api/models/status").await["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == model)
+        .cloned()
+}
+
+/// Polls `/api/system` until `predicate` holds.
+async fn wait_for_system(app: &Router, predicate: impl Fn(&Value) -> bool, what: &str) -> Value {
+    for _ in 0..600 {
+        let system = get(app, "/api/system").await;
+        if predicate(&system) {
+            return system;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// Opens a chat stream and returns its body and session id.
+async fn stream(app: &Router, options: Value) -> (Body, String) {
+    let mut options = options;
+    options["stream"] = true.into();
+    let response = app
+        .clone()
+        .oneshot(request("/v1/chat/completions", chat_body(options)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let session_id = response.headers()["x-magnetar-session-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    (response.into_body(), session_id)
+}
+
+fn events_of(sse: &str) -> Vec<Value> {
+    sse.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect()
+}
+
+/// The checkpoint is read once: later requests answer without its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_checkpoint_answers_without_its_files() {
+    let dir = ModelDir::new("resident");
+    let app = dir.app();
+    let listed = status_of(&app, MODEL).await.expect("listed before loading");
+    assert_eq!(listed["loaded"], false);
+
+    let (status, body) = send(&app, request("/api/models/load", json!({"model": MODEL}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["loaded"], true);
+    fs::remove_dir_all(dir.checkpoint()).unwrap();
+
+    let (status, first) = chat(&app, json!({"max_tokens": 5})).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert!(!text_of(&first).is_empty());
+    assert_eq!(first["choices"][0]["finish_reason"], "length");
+    // Token counts of the model's own tokenizer: "hi" is one token.
+    assert_eq!(first["usage"]["prompt_tokens"], 1);
+    assert_eq!(first["usage"]["completion_tokens"], 5);
+
+    let (_, second) = chat(&app, json!({"max_tokens": 5})).await;
+    assert_eq!(text_of(&second), text_of(&first));
+
+    let (status, body) = send(&app, request("/api/models/unload", json!({"model": MODEL}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(status_of(&app, MODEL).await.is_none(), "its files are gone");
+    let (status, body) = chat(&app, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+/// A request loads the checkpoint it names, once for several requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_requests_load_the_checkpoint_once_and_all_answer() {
+    let dir = ModelDir::new("concurrent");
+    let app = dir.app();
+    let requests: Vec<_> = (0..4)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move { chat(&app, json!({"max_tokens": 5})).await })
+        })
+        .collect();
+    let mut texts = Vec::new();
+    for request in requests {
+        let (status, body) = request.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        texts.push(text_of(&body).to_string());
+    }
+    texts.dedup();
+    assert_eq!(texts.len(), 1, "one model, one greedy answer: {texts:?}");
+    let system = get(&app, "/api/system").await;
+    assert_eq!(system["loaded_models"], 1);
+    assert_eq!(system["active_requests"], 0);
+}
+
+/// A stream sends the text piece by piece, and it is the plain answer's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_sends_the_text_in_pieces() {
+    let dir = ModelDir::new("stream");
+    let app = dir.app();
+    let (_, whole) = chat(&app, json!({"max_tokens": 6})).await;
+    let (body, session_id) = stream(&app, json!({"max_tokens": 6})).await;
+    assert!(!session_id.is_empty());
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let sse = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(sse.trim_end().ends_with("data: [DONE]"), "{sse}");
+    let events = events_of(&sse);
+    let pieces: Vec<_> = events
+        .iter()
+        .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    // At most one per token: a special token has no text.
+    assert!((2..=6).contains(&pieces.len()), "{pieces:?}");
+    assert_eq!(pieces.concat(), text_of(&whole));
+    assert_eq!(
+        events.last().unwrap()["choices"][0]["finish_reason"],
+        "length"
+    );
+}
+
+/// A client that leaves stops its generation, and the model answers the next
+/// request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_stops_its_generation() {
+    let dir = ModelDir::new("leaves");
+    let app = dir.app();
+    let (mut body, session_id) = stream(&app, json!({"max_tokens": 1_000_000})).await;
+    body.frame().await.expect("a first event").unwrap();
+    assert_eq!(status_of(&app, MODEL).await.unwrap()["active_requests"], 1);
+    let (status, busy) = send(&app, request("/api/models/unload", json!({"model": MODEL}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+    drop(body);
+    let system = wait_for_system(
+        &app,
+        |system| system["active_requests"] == 0 && system["cancelled_requests"] == 1,
+        "the generation to stop",
+    )
+    .await;
+    assert_eq!(system["cancelled_session_ids"][0], session_id.as_str());
+
+    // The same for a plain request whose connection closes.
+    let plain = tokio::spawn({
+        let app = app.clone();
+        async move { chat(&app, json!({"max_tokens": 1_000_000})).await }
+    });
+    wait_for_system(
+        &app,
+        |system| system["active_requests"] == 1,
+        "the plain request",
+    )
+    .await;
+    plain.abort();
+    wait_for_system(
+        &app,
+        |system| system["active_requests"] == 0,
+        "the plain request to stop",
+    )
+    .await;
+    let (status, body) = chat(&app, json!({"max_tokens": 2})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A client that stops reading holds its own stream, not the model.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_stops_reading_does_not_block_the_model() {
+    let dir = ModelDir::new("stalled");
+    let app = dir.app();
+    let (stalled, _) = stream(&app, json!({"max_tokens": 200})).await;
+    let answer = tokio::time::timeout(
+        Duration::from_secs(60),
+        chat(&app, json!({"max_tokens": 2})),
+    )
+    .await
+    .expect("the model is free although the first stream is not read");
+    assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+    drop(stalled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sampling_and_stop_options_are_followed() {
+    let dir = ModelDir::new("options");
+    let app = dir.app();
+    let (_, greedy) = chat(&app, json!({"max_tokens": 12})).await;
+    let greedy = text_of(&greedy).to_string();
+
+    let sampled = |seed: u64| {
+        chat(
+            &app,
+            json!({"max_tokens": 12, "temperature": 1.5, "seed": seed}),
+        )
+    };
+    let first = sampled(7).await.1;
+    assert_eq!(text_of(&first), text_of(&sampled(7).await.1));
+    let mut others = Vec::new();
+    for seed in 8..12 {
+        others.push(text_of(&sampled(seed).await.1).to_string());
+    }
+    assert!(
+        others.iter().any(|text| text != text_of(&first)),
+        "another seed gives another text: {others:?}"
+    );
+    let mut unseeded = Vec::new();
+    for _ in 0..5 {
+        let (_, body) = chat(&app, json!({"max_tokens": 12, "temperature": 1.5})).await;
+        unseeded.push(text_of(&body).to_string());
+    }
+    unseeded.dedup();
+    assert!(unseeded.len() > 1, "no seed, yet always {unseeded:?}");
+
+    // The text ends before the stop sequence, whichever token it starts in.
+    let middle = greedy.len() / 2;
+    let stop = &greedy[middle..middle + 3];
+    let (_, stopped) = chat(&app, json!({"max_tokens": 12, "stop": stop})).await;
+    assert_eq!(
+        text_of(&stopped),
+        &greedy[..greedy.find(stop).unwrap()],
+        "{greedy:?} stopped at {stop:?}"
+    );
+    assert_eq!(stopped["choices"][0]["finish_reason"], "stop");
+
+    for (options, code) in [
+        (json!({"max_tokens": 0}), "invalid_max_tokens"),
+        (json!({"stop": ["x", ""]}), "empty_stop"),
+        (json!({"temperature": -1.0}), "invalid_parameters"),
+        (
+            json!({"temperature": -1.0, "stream": true}),
+            "invalid_parameters",
+        ),
+    ] {
+        let (status, body) = chat(&app, options.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{options}: {body}");
+        assert_eq!(body["error"]["code"], code, "{options}");
+    }
+}
+
+/// The Runtime stops at the end tokens it is given, which the checkpoint
+/// states in up to three files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generation_ends_at_an_end_token_of_the_checkpoint() {
+    let dir = ModelDir::new("end");
+    let app = dir.app();
+    let (_, whole) = chat(&app, json!({"max_tokens": 12})).await;
+    let text = text_of(&whole).to_string();
+    // Any token the model does generate, declared as a second end token.
+    let (id, token) = (2..VOCABULARY.len())
+        .map(|id| (id, VOCABULARY[id]))
+        .filter(|(_, token)| token.len() > 1 && text.contains(token))
+        .min_by_key(|(_, token)| text.find(token))
+        .expect("a token of several letters");
+    fs::write(
+        dir.checkpoint().join("generation_config.json"),
+        json!({"eos_token_id": [1, id]}).to_string(),
+    )
+    .unwrap();
+    send(&app, request("/api/models/unload", json!({"model": MODEL}))).await;
+    let (status, ended) = chat(&app, json!({"max_tokens": 12})).await;
+    assert_eq!(status, StatusCode::OK, "{ended}");
+    assert_eq!(text_of(&ended), &text[..text.find(token).unwrap()]);
+    assert_eq!(ended["choices"][0]["finish_reason"], "stop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_constraint_binds_a_checkpoint() {
+    let dir = ModelDir::new("constraint");
+    let app = dir.app();
+    let (status, body) = chat(&app, json!({"max_tokens": 8, "regex": "[a-d]"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        ["a", "b", "c", "d"].contains(&text_of(&body)),
+        "{:?}",
+        text_of(&body)
+    );
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_without_a_chat_template_only_completes() {
+    let dir = ModelDir::new("template");
+    let config = dir.checkpoint().join("tokenizer_config.json");
+    fs::write(&config, r#"{"bos_token": "<bos>", "eos_token": "<eos>"}"#).unwrap();
+    let app = dir.app();
+    let (status, body) = chat(&app, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "missing_chat_template");
+    let completion = json!({"model": MODEL, "prompt": "hi", "max_tokens": 3});
+    let (status, body) = send(&app, request("/v1/completions", completion)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["usage"]["completion_tokens"], 3);
+
+    // The template of recent checkpoints, in its own file.
+    send(&app, request("/api/models/unload", json!({"model": MODEL}))).await;
+    fs::write(
+        dir.checkpoint().join("chat_template.jinja"),
+        "{{ messages[0].content }}",
+    )
+    .unwrap();
+    let (status, body) = chat(&app, json!({"max_tokens": 3})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// What cannot be served is refused, and nothing is kept loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_checkpoint_cannot_do_is_refused() {
+    let dir = ModelDir::new("refused");
+    let app = dir.app();
+    let embedding = json!({"model": MODEL, "input": "hi"});
+    let (status, body) = send(&app, request("/v1/embeddings", embedding)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["code"], "embeddings_unsupported");
+
+    let config = dir.checkpoint().join("config.json");
+    let original = fs::read_to_string(&config).unwrap();
+    for (changed, code) in [
+        (
+            original.replace("\"qwen2\"", "\"llama\""),
+            "unsupported_architecture",
+        ),
+        ("{".to_string(), "artifact-invalid"),
+        // The weights do not have the shapes this announces.
+        (
+            original.replace("\"intermediate_size\":8", "\"intermediate_size\":16"),
+            "artifact-invalid",
+        ),
+        // The Model Component builds no graph for this one.
+        (
+            original.replace("\"hidden_size\":8", "\"hidden_size\":16"),
+            "artifact-invalid",
+        ),
+    ] {
+        assert_ne!(changed, original);
+        fs::write(&config, &changed).unwrap();
+        let (status, body) = chat(&app, json!({})).await;
+        assert!(status.is_client_error(), "{changed}: {status} {body}");
+        assert_eq!(body["error"]["code"], code, "{changed}: {body}");
+        assert_eq!(status_of(&app, MODEL).await.unwrap()["loaded"], false);
+    }
+    fs::write(&config, &original).unwrap();
+    let (status, body) = chat(&app, json!({"max_tokens": 2})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let system = get(&app, "/api/system").await;
+    assert_eq!(system["active_requests"], 0);
+}

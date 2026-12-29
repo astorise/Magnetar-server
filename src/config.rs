@@ -22,7 +22,8 @@ pub struct ServerConfig {
     #[arg(long, env = "MAGNETAR_API_KEY")]
     pub api_key: Option<String>,
 
-    /// Optional directory containing local model artifacts.
+    /// Directory of Hugging Face checkpoints, one per subdirectory, whose name
+    /// is the model id. Every checkpoint in it is trusted.
     #[arg(long, env = "MAGNETAR_MODEL_DIR")]
     pub model_dir: Option<PathBuf>,
 

@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod model_manager;
 pub mod openai;
+pub mod resident_model;
 
 use std::sync::Arc;
 

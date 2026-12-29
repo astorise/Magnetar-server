@@ -11,6 +11,8 @@ publish = false
 axum = { version = "0.8", features = ["json", "macros"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "61348f1be03ad728ecdc10277c9075d0a1a6ea64" }
+magnetar-provider-cpu = { git = "https://github.com/astorise/Magnetar-provider-CPU", rev = "d1f12555ff750ca4f064aaf33b0a379df5ceb06f" }
 magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -21,5 +23,23 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 http-body-util = "0.1"
+
+# Magnetar's modules name its crates by path (`../../magnetar-runtime`), as in
+# a Magnetar checkout. Built from their own repositories, they take them here.
+[patch."https://github.com/astorise/Magnetar-loader-HuggingFace"]
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+magnetar-format-safetensors = { git = "https://github.com/astorise/Magnetar-format-safetensors", rev = "593321f951a785c6b89447427648d163ea4a3174" }
+
+[patch."https://github.com/astorise/Magnetar-format-safetensors"]
+magnetar-model = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+
+[patch."https://github.com/astorise/Magnetar-provider-CPU"]
+magnetar-core = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+magnetar-graph = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+magnetar-kernel = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }
+magnetar-provider-api = { git = "https://github.com/astorise/Magnetar", rev = "9df27e50c4e9a18157e52cc8d280a15fef6aa116" }

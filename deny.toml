@@ -27,6 +27,13 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# The same exception as Magnetar's: `tokenizers 1.0` brings `colored`
+# (`tk-encode` -> `ptr_hash` -> `colored`), whose weak copyleft covers its own
+# files only. No other crate may be MPL-2.0.
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "colored"
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
@@ -34,4 +41,7 @@ required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/astorise/Magnetar",
+    "https://github.com/astorise/Magnetar-format-safetensors",
+    "https://github.com/astorise/Magnetar-loader-HuggingFace",
+    "https://github.com/astorise/Magnetar-provider-CPU",
 ]
