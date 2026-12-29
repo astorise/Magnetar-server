@@ -378,6 +378,12 @@ async fn sampling_and_stop_options_are_followed() {
         (json!({"max_tokens": 0}), "invalid_max_tokens"),
         (json!({"stop": ["x", ""]}), "empty_stop"),
         (json!({"temperature": -1.0}), "invalid_parameters"),
+        (json!({"top_p": -1.0}), "invalid_parameters"),
+        (json!({"top_p": 1.5, "stream": true}), "invalid_parameters"),
+        (
+            json!({"temperature": 1.0, "top_p": 1.5}),
+            "invalid_parameters",
+        ),
         (
             json!({"temperature": -1.0, "stream": true}),
             "invalid_parameters",
