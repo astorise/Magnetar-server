@@ -247,6 +247,7 @@ async fn a_loaded_checkpoint_answers_without_its_files() {
     let dir = ModelDir::new("resident");
     let app = dir.app();
     let listed = status_of(&app, MODEL).await.expect("listed before loading");
+    assert_eq!(listed["provider"], "native-cpu");
     assert_eq!(listed["loaded"], false);
 
     let (status, body) = send(&app, request("/api/models/load", json!({"model": MODEL}))).await;

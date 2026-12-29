@@ -14,7 +14,7 @@ use magnetar_loader_huggingface::{
     HuggingFaceChatTemplateFormatter, HuggingFaceIngestor, HuggingFaceTokenizer,
     parse_tokenizer_config,
 };
-use magnetar_provider_cpu::ReferenceCpuProvider;
+use magnetar_provider_cpu::native::NativeCpuProvider;
 use magnetar_runtime::model::ModelTrustStore;
 use magnetar_runtime::production_model_ingestion::{
     ProductionModelArtifactIngestor, ProductionModelSource,
@@ -306,7 +306,7 @@ impl Checkpoint {
             fixture,
             ingested.payload_source.as_ref(),
             trust,
-            Arc::new(ReferenceCpuProvider::new()),
+            Arc::new(NativeCpuProvider::new()),
             Some(component.digest),
             ProductionLoadOptions::default(),
         )

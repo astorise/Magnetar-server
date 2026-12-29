@@ -50,24 +50,32 @@ request the same answer each time. The server draws one instead.
 glibc keeps the memory a thread freed. The server asks for its release after an
 unload.
 
+### D9. A checkpoint runs on the optimized CPU Provider
+The reference CPU Provider is the correctness baseline and takes seconds per
+token (see "Measured"). The optimized one comes from the same crate, runs on
+every platform the server builds for, and uses vector instructions where the
+processor has them. It keeps weights quantized in the checkpoint packed, and
+multiplies those with int8 activations by default, which
+`MAGNETAR_CPU_INT8_ACTIVATIONS=0` turns off. `qwen-test` stays on the reference
+Provider: the Runtime opens it itself.
+
 ## Measured
 `Qwen2.5-0.5B-Instruct` (revision `7ae5576`, 988 MB of bf16), release build, four
 cloud cores, one run each, 2026-12-29. These figures describe one machine; they
 are no benchmark.
 
-| | |
-| :--- | :--- |
-| Load, with the generated token | 13.5 s |
-| Memory once loaded | 4.9 GB |
-| Memory after unload, without and with D8 | 2.8 GB, 31 MB |
-| Chat prompt of 41 tokens, answer of 1 token | 14.2 s and 15.7 s |
-| Each further token | 2.4 s to 2.7 s |
-| Model free after a client leaves | 2.9 s |
+| | Reference CPU | Optimized CPU |
+| :--- | :--- | :--- |
+| Load, with the generated token | 13.5 s | 7.3 s |
+| Memory, loaded and used | 4.9 GB | 1.5 GB |
+| Memory after unload, without and with D8 | 2.8 GB, 31 MB | 882 MB, 33 MB |
+| Chat prompt of 41 tokens, one-word answer | 14.2 s and 15.7 s | 0.28 s and 0.37 s |
+| Each further token | 2.4 s to 2.7 s | 30 ms |
+| Model free after a client leaves | 2.9 s | 0.06 s |
 
-It answered "Paris" to the capital of France, twice, without another load, and
-stopped by itself. Sampled stacks show the time in the reference CPU Provider: 7
-of 12 in its matrix product, on one core, and 5 of 12 copying weights, which it
-does at every token. Speed is a matter for the Provider, or for another one.
+Both answered "Paris" to the capital of France, twice, without another load, and
+stopped by themselves. The optimized Provider's threads sleep between requests:
+0.09 s of CPU in 8 s with the model loaded.
 
 ## Limits
 - A character that spans several tokens is received as `�`: the Runtime's

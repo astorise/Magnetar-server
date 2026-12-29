@@ -52,7 +52,7 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 - The first request that names a checkpoint loads it, as `POST /api/models/load` does. It then stays in memory until `POST /api/models/unload`: later requests read nothing from disk.
 - Loading ends with the generation of one token, so that a checkpoint reported as loaded can answer. One that is incomplete, malformed or of an unsupported architecture is refused with a `400`. The bundled Model Component runs the Qwen2, Qwen2-MoE, Qwen3.5 and Qwen4-exp families; `Qwen2.5-0.5B-Instruct` is the one tried so far.
 - The operator vouches for the content of `--model-dir`: every checkpoint in it is trusted. A request can only name a direct subdirectory.
-- A checkpoint runs on the reference CPU Provider, which favours correctness over speed. On four cloud cores, `Qwen2.5-0.5B-Instruct` takes about 13 s to load, 5 GB of memory and 2.5 s per token.
+- A checkpoint runs on the optimized CPU Provider, on every hardware thread (`MAGNETAR_CPU_THREADS` sets another number). On four cloud cores, `Qwen2.5-0.5B-Instruct` takes about 7 s to load, 1.5 GB of memory and 30 ms per token.
 - A model runs one generation at a time, in the order of the requests; the others wait. `--max-concurrent-requests` bounds how many.
 - `max_tokens` (512 when absent), `temperature`, `top_p`, `seed` and `stop` are followed. The answer is greedy when `temperature` is absent or `0`; otherwise it changes from one request to the next unless `seed` is set. The other defaults of `generation_config.json` are not applied, only its end tokens.
 - `/v1/embeddings` refuses a checkpoint: the Runtime computes no embeddings.

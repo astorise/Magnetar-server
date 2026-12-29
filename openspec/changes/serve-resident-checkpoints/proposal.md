@@ -10,7 +10,7 @@ is idle, can be connected.
 
 ## What Changes
 - `--model-dir` serves the Hugging Face checkpoints it holds, one per
-  subdirectory, on the reference CPU Provider.
+  subdirectory, on the optimized CPU Provider.
 - A checkpoint is loaded once, by the first request that names it or by
   `/api/models/load`, and stays in memory until it is unloaded.
 - `/v1/chat/completions` and `/v1/completions` follow `max_tokens`,
@@ -21,9 +21,8 @@ is idle, can be connected.
 - `qwen-test` keeps its behavior.
 
 ## Not in this change
-- Another Provider than the reference CPU one, and GGUF checkpoints.
+- A GPU, and GGUF checkpoints.
 - Batching: a model runs one generation at a time.
-- The speed of the reference CPU Provider (see design.md, "Measured").
 
 ## Impact
 - Code: `src/resident_model.rs` (new), `src/model_manager.rs`, `src/openai.rs`,

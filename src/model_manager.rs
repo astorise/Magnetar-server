@@ -23,6 +23,11 @@ use crate::resident_model::{
 /// The built-in test model, always available.
 const FIXTURE_MODEL: &str = "qwen-test";
 
+/// What `/api/system` and the model lists call the CPU Providers: the Runtime
+/// runs the test model on the first, a checkpoint runs on the second.
+const REFERENCE_CPU: &str = "reference-cpu";
+const NATIVE_CPU: &str = "native-cpu";
+
 pub(crate) const QWEN_COMPONENT_BYTES: &[u8] =
     include_bytes!("../fixtures/qwen-real.component.wasm");
 pub(crate) const QWEN_COMPONENT_MANIFEST_BYTES: &[u8] =
@@ -204,7 +209,12 @@ impl ResidentModelInfo {
             loaded_at: None,
             last_used_at: None,
             active_requests: 0,
-            provider: "reference-cpu".to_string(),
+            provider: if id == FIXTURE_MODEL {
+                REFERENCE_CPU
+            } else {
+                NATIVE_CPU
+            }
+            .to_string(),
         }
     }
 }
@@ -466,11 +476,13 @@ impl ModelManager {
             os: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
             uptime_secs: self.started_at.elapsed().as_secs(),
-            providers: vec![ProviderStatus {
-                id: "reference-cpu".to_string(),
-                available: true,
-                device: format!("cpu ({})", std::env::consts::ARCH),
-            }],
+            providers: [NATIVE_CPU, REFERENCE_CPU]
+                .map(|id| ProviderStatus {
+                    id: id.to_string(),
+                    available: true,
+                    device: format!("cpu ({})", std::env::consts::ARCH),
+                })
+                .into(),
             loaded_models,
             active_requests: self.active_requests.load(Ordering::Relaxed),
             total_requests: self.total_requests.load(Ordering::Relaxed),

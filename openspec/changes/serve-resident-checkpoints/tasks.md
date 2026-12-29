@@ -1,5 +1,5 @@
 ## 1. Resident checkpoints
-- [x] 1.1 Load a Hugging Face checkpoint of `--model-dir` on the reference CPU Provider, once for concurrent requests, and keep it until it is unloaded. Test: `a_loaded_checkpoint_answers_without_its_files` deletes the files after the load; `concurrent_requests_load_the_checkpoint_once_and_all_answer`.
+- [x] 1.1 Load a Hugging Face checkpoint of `--model-dir` on the optimized CPU Provider, once for concurrent requests, and keep it until it is unloaded. Test: `a_loaded_checkpoint_answers_without_its_files` deletes the files after the load; `concurrent_requests_load_the_checkpoint_once_and_all_answer`.
 - [x] 1.2 Refuse with a `4xx` what is malformed, incomplete, of an unsupported architecture or does not run, and list none of it as loaded. Test: `what_a_checkpoint_cannot_do_is_refused`.
 - [x] 1.3 Refuse to unload a model in use, and give its memory back once unloaded. Test: `a_client_that_leaves_stops_its_generation` for the refusal; memory measured on a real checkpoint (design.md, "Measured").
 
