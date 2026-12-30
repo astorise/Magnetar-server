@@ -3,6 +3,8 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use magnetar_runtime::speculative_generation::MAX_SPECULATIVE_DRAFT_TOKENS;
+
 use crate::device::Device;
 use crate::kernel_tuning::KernelTuning;
 
@@ -76,6 +78,16 @@ pub struct ServerConfig {
         value_parser = parse_positive_usize
     )]
     pub max_active_sessions: usize,
+
+    /// Most tokens of an answer that are guessed, then checked in one
+    /// computation of the model, up to 7. 0 guesses none. Checkpoints only.
+    #[arg(
+        long,
+        env = "MAGNETAR_MAX_DRAFT_TOKENS",
+        default_value_t = 0,
+        value_parser = parse_draft_tokens
+    )]
+    pub max_draft_tokens: usize,
 }
 
 /// See [`ServerConfig::max_active_sessions`].
@@ -89,6 +101,15 @@ fn parse_positive_usize(raw: &str) -> Result<usize, String> {
         return Err("must be at least 1".to_string());
     }
     Ok(value)
+}
+
+fn parse_draft_tokens(raw: &str) -> Result<usize, String> {
+    match raw.parse() {
+        Ok(value) if value <= MAX_SPECULATIVE_DRAFT_TOKENS => Ok(value),
+        _ => Err(format!(
+            "must be a whole number from 0 to {MAX_SPECULATIVE_DRAFT_TOKENS}"
+        )),
+    }
 }
 
 impl Default for ServerConfig {
@@ -105,6 +126,7 @@ impl Default for ServerConfig {
             idle_timeout_secs: None,
             max_concurrent_requests: None,
             max_active_sessions: DEFAULT_ACTIVE_SESSIONS,
+            max_draft_tokens: 0,
         }
     }
 }
@@ -125,6 +147,24 @@ mod tests {
         for refused in ["0", "-1", "many"] {
             let option = format!("--max-active-sessions={refused}");
             assert!(sessions(&[&option]).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn no_token_is_guessed_unless_the_operator_asks_for_it() {
+        let drafts = |arguments: &[&str]| {
+            ServerConfig::try_parse_from([&["magnetar-server"], arguments].concat())
+                .map(|config| config.max_draft_tokens)
+        };
+        assert_eq!(drafts(&[]).unwrap(), 0);
+        assert_eq!(ServerConfig::default().max_draft_tokens, 0);
+        for accepted in 0..=7 {
+            let option = format!("--max-draft-tokens={accepted}");
+            assert_eq!(drafts(&[&option]).unwrap(), accepted);
+        }
+        for refused in ["8", "-1", "some"] {
+            let option = format!("--max-draft-tokens={refused}");
+            assert!(drafts(&[&option]).is_err(), "{refused}");
         }
     }
 }

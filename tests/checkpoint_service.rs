@@ -53,10 +53,16 @@ impl ModelDir {
 
     /// A server that advances `sessions` requests of a checkpoint together.
     fn app_answering(&self, sessions: usize) -> Router {
+        self.app_with(sessions, 0)
+    }
+
+    /// The same, which guesses up to `drafts` tokens at a time.
+    fn app_with(&self, sessions: usize, drafts: usize) -> Router {
         build_router(ModelManager::new(ServerConfig {
             model_dir: Some(self.0.clone()),
             device: device(),
             max_active_sessions: sessions,
+            max_draft_tokens: drafts,
             ..ServerConfig::default()
         }))
     }
@@ -394,6 +400,59 @@ async fn a_request_is_answered_beside_a_long_one() {
     }
     long.frame().await.expect("the long one goes on").unwrap();
     drop(long);
+}
+
+/// Guessing the next tokens changes no answer, streamed or not, alone or beside
+/// others. The answer says how many guesses were right. A constrained answer is
+/// not guessed.
+#[tokio::test(flavor = "multi_thread")]
+async fn guessed_tokens_change_no_answer() {
+    let dir = ModelDir::new("guesses");
+    let plain = dir.app();
+    let guessing = dir.app_with(4, 7);
+    let (_, whole) = chat(&plain, json!({"max_tokens": 60})).await;
+    // Long enough to end where guesses are right.
+    let stop = &text_of(&whole)[10..40];
+    let guessed = [
+        json!({"max_tokens": 60}),
+        json!({"max_tokens": 60, "stop": stop}),
+        json!({"max_tokens": 60, "temperature": 0.01, "seed": 7}),
+    ];
+    let mut alone = Vec::new();
+    for options in &guessed {
+        let (_, expected) = chat(&plain, options.clone()).await;
+        assert!(expected["usage"]["completion_tokens_details"].is_null());
+        let (status, answer) = chat(&guessing, options.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["choices"], expected["choices"], "{options}");
+        let mut usage = answer["usage"].clone();
+        let details = usage["completion_tokens_details"].take();
+        let accepted = details["accepted_prediction_tokens"].as_u64().unwrap();
+        let tokens = usage["completion_tokens"].as_u64().unwrap();
+        assert!((1..tokens).contains(&accepted), "{options}: {answer}");
+        assert!(details["rejected_prediction_tokens"].is_u64(), "{answer}");
+        alone.push(expected);
+    }
+    let constrained = json!({"max_tokens": 8, "regex": "[a-d]"});
+    let (_, expected) = chat(&plain, constrained.clone()).await;
+    let (status, answer) = chat(&guessing, constrained).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["choices"], expected["choices"]);
+    assert!(answer["usage"]["completion_tokens_details"].is_null());
+
+    let together = futures_util::future::join_all(
+        (guessed.iter()).map(|options| chat(&guessing, options.clone())),
+    );
+    for ((_, answer), expected) in together.await.iter().zip(&alone) {
+        assert_eq!(answer["choices"], expected["choices"]);
+    }
+    let (body, _) = stream(&guessing, json!({"max_tokens": 60})).await;
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let text: String = events_of(std::str::from_utf8(&bytes).unwrap())
+        .iter()
+        .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(text, text_of(&whole));
 }
 
 /// A prompt cut into pieces, for the requests beside it, gets the same answer.

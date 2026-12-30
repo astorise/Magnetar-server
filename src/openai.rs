@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::model_manager::{ModelManager, TurnPrompt, TurnRequest};
-use crate::resident_model::{StreamItem, StreamReceiver, model_failed};
+use crate::resident_model::{Finished, StreamItem, StreamReceiver, model_failed};
 
 /// Response header naming the session of a request, as `/api/system` does.
 const SESSION_ID_HEADER: HeaderName = HeaderName::from_static("x-magnetar-session-id");
@@ -227,6 +227,30 @@ pub struct UsageStats {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+/// The tokens guessed, under OpenAI's names. Here the rejected ones are not
+/// counted in `completion_tokens`.
+#[derive(Debug, Serialize)]
+pub struct CompletionTokensDetails {
+    pub accepted_prediction_tokens: u64,
+    pub rejected_prediction_tokens: u64,
+}
+
+impl From<&Finished> for UsageStats {
+    fn from(finished: &Finished) -> Self {
+        Self {
+            prompt_tokens: finished.prompt_tokens,
+            completion_tokens: finished.completion_tokens,
+            total_tokens: finished.prompt_tokens + finished.completion_tokens,
+            completion_tokens_details: finished.drafts.map(|drafts| CompletionTokensDetails {
+                accepted_prediction_tokens: drafts.accepted,
+                rejected_prediction_tokens: drafts.rejected,
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -405,12 +429,7 @@ pub async fn chat_completions(
                 },
                 finish_reason: completion.finished.reason,
             }],
-            usage: UsageStats {
-                prompt_tokens: completion.finished.prompt_tokens,
-                completion_tokens: completion.finished.completion_tokens,
-                total_tokens: completion.finished.prompt_tokens
-                    + completion.finished.completion_tokens,
-            },
+            usage: UsageStats::from(&completion.finished),
         };
         with_session_id(&completion.session_id, Json(response))
     }
@@ -551,12 +570,7 @@ pub async fn completions(
                 index: 0,
                 finish_reason: completion.finished.reason,
             }],
-            usage: UsageStats {
-                prompt_tokens: completion.finished.prompt_tokens,
-                completion_tokens: completion.finished.completion_tokens,
-                total_tokens: completion.finished.prompt_tokens
-                    + completion.finished.completion_tokens,
-            },
+            usage: UsageStats::from(&completion.finished),
         };
         with_session_id(&completion.session_id, Json(response))
     }

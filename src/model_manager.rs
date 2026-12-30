@@ -6,6 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use magnetar_runtime::output_constraints::{self, OutputConstraint};
 use magnetar_runtime::serving_loop::QosProfile;
+use magnetar_runtime::speculative_generation::SpeculationSettings;
 use magnetar_runtime::{
     ChatMessage, FirstNativeChatSession, GenerationParameters, InferenceSessionId, ModelRef,
     PromptInput, Provider, register_qwen_component_artifact,
@@ -156,6 +157,7 @@ impl TurnRequest {
         self,
         checkpoint: &ModelHandle,
         mut parameters: GenerationParameters,
+        max_draft_tokens: usize,
     ) -> Result<CheckpointRequest, ApiError> {
         let prompt = match self.prompt {
             TurnPrompt::Text(text) => PromptInput::PlainText(text),
@@ -177,6 +179,15 @@ impl TurnRequest {
             // Without a seed the Runtime derives one from the scores, which
             // would answer the same request the same way every time.
             parameters.seed = self.seed.or_else(|| Some(Uuid::new_v4().as_u64_pair().0));
+        }
+        // The Runtime refuses the two together: the state of a constraint does
+        // not go back over a wrong guess.
+        if max_draft_tokens > 0 && parameters.output_constraint.is_none() {
+            parameters.speculation = SpeculationSettings {
+                enabled: true,
+                max_draft_tokens,
+                ..SpeculationSettings::default()
+            };
         }
         parameters
             .validate()
@@ -709,7 +720,8 @@ impl ModelManager {
             })
             .await;
         };
-        let request = request.for_checkpoint(&checkpoint, parameters)?;
+        let request =
+            request.for_checkpoint(&checkpoint, parameters, self.config.max_draft_tokens)?;
         let session_id = claim.session_id.clone();
         let mut events = checkpoint.submit(request, QosProfile::Batch, claim)?;
         let mut text = String::new();
@@ -746,7 +758,8 @@ impl ModelManager {
         let (decision_tx, decision_rx) = oneshot::channel::<()>();
         let manager = Arc::clone(self);
         if let Some(checkpoint) = checkpoint {
-            let request = request.for_checkpoint(&checkpoint, parameters)?;
+            let request =
+                request.for_checkpoint(&checkpoint, parameters, self.config.max_draft_tokens)?;
             let session_id = claim.session_id.clone();
             let rx = checkpoint.submit(request, QosProfile::Interactive, claim)?;
             tracing::info!(%session_id, model = %model_key, "streaming generation queued");
@@ -932,6 +945,7 @@ fn fixture_finished(prompt: &str, text: &str) -> Finished {
         reason: "stop",
         prompt_tokens: prompt.split_whitespace().count().max(1),
         completion_tokens: text.split_whitespace().count().max(1),
+        drafts: None,
     }
 }
 

@@ -56,6 +56,17 @@ pub struct Finished {
     pub reason: &'static str,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    /// `None` when no token was to be guessed, or the model checks no guess.
+    pub drafts: Option<Drafts>,
+}
+
+/// The tokens guessed for an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Drafts {
+    /// Those of the answer.
+    pub accepted: u64,
+    /// Those the model did not choose. They are not in the answer.
+    pub rejected: u64,
 }
 
 /// One event of a generation.

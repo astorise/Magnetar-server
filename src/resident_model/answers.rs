@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::mpsc as jobs;
 
+use magnetar_runtime::generation::GenerationDiagnosticKind;
 use magnetar_runtime::serving_loop::{QosProfile, ServingPolicy, ServingSessionId};
 use magnetar_runtime::{
     ChatTemplateFormatter, EosPolicy, FinishReason, GenerationResult, GenerationStreamEvent,
@@ -10,7 +11,9 @@ use magnetar_runtime::{
     ServedEvent, ServedUpdate, StopConditions, TokenId,
 };
 
-use super::{Checkpoint, DEFAULT_MAX_TOKENS, Finished, Job, StopFilter, StreamItem, StreamSender};
+use super::{
+    Checkpoint, DEFAULT_MAX_TOKENS, Drafts, Finished, Job, StopFilter, StreamItem, StreamSender,
+};
 use crate::error::ApiError;
 use crate::model_manager::Claim;
 
@@ -69,6 +72,11 @@ impl Answer {
         let last = result
             .map_err(ApiError::from_inference_error)
             .and_then(|result| {
+                for diagnostic in &result.output.diagnostics {
+                    if diagnostic.kind == GenerationDiagnosticKind::SpeculationUnsupported {
+                        tracing::info!(reason = %diagnostic.message, "answered without guesses");
+                    }
+                }
                 if let Some(session) = &result.session {
                     self.claim.answered_in(session, self.events.is_closed());
                 }
@@ -109,6 +117,10 @@ fn finished(result: &GenerationResult, stopped: bool) -> Result<Finished, ApiErr
         reason,
         prompt_tokens: result.output.usage.prompt_tokens,
         completion_tokens: result.output.usage.generated_tokens,
+        drafts: result.output.usage.speculation.map(|stats| Drafts {
+            accepted: stats.accepted_tokens,
+            rejected: stats.drafted_tokens - stats.accepted_tokens,
+        }),
     })
 }
 
