@@ -120,6 +120,17 @@ Tokens per second with `Qwen2.5-0.5B-Instruct` on four cloud cores, medians of 3
 
 A client that arrives while the class is being rewritten gets its first token after 267 ms without guesses and 334 ms with up to 7.
 
+On an RTX 3060, guesses make copied text faster and everything else slower. Medians of 5:
+
+| Request | No guess | Up to 4 | Up to 7 |
+|---|---|---|---|
+| Rewrite a Python class | 226.6 (225.5–228.2) | 285.9 (282.0–292.1) | 325.1 (307.5–341.7) |
+| Turn a list into JSON | 229.6 (227.6–230.3) | 197.4 (193.1–199.3) | 201.3 (199.8–205.8) |
+| Write a story | 235.0 (234.8–235.6) | 221.8 (221.1–222.2) | 215.1 (214.1–216.5) |
+| Four of these at once, prompts included | 354.5 (316.8–358.5) | 314.8 (298.0–339.4) | 287.7 (275.1–307.6) |
+
+There, a client that arrives while the class is being rewritten waits 171 ms for its first token with up to 7 guesses, against 33 ms without. Turn guesses on for a GPU only if most answers copy their prompt.
+
 ### Running on an NVIDIA GPU
 
 ```bash
