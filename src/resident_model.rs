@@ -405,7 +405,7 @@ impl Checkpoint {
             claim,
         }) = self.next(queue)
         {
-            let result = self.generate(request, &events);
+            let result = self.generate(request, &events, &claim);
             // Before the last event: a client that has it may unload the model.
             drop(claim);
             if let Some(finished) = result.transpose() {
@@ -420,6 +420,7 @@ impl Checkpoint {
         &mut self,
         request: CheckpointRequest,
         events: &StreamSender,
+        claim: &Claim,
     ) -> Result<Option<Finished>, ApiError> {
         // The wait in the queue can be long.
         if events.is_closed() {
@@ -470,6 +471,9 @@ impl Checkpoint {
                 },
             )
             .map_err(ApiError::from_inference_error)?;
+        if let Some(session) = &outcome.result.session {
+            claim.answered_in(session, left);
+        }
         if left {
             return Ok(None);
         }
