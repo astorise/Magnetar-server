@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use clap::Parser;
 use magnetar_server::build_router;
 use magnetar_server::config::ServerConfig;
-use magnetar_server::model_manager::ModelManager;
+use magnetar_server::model_manager::{ModelManager, check_kernel_tuning};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -16,6 +16,20 @@ async fn main() {
         .init();
 
     let config = ServerConfig::parse();
+    // A server on another device than the one asked for, or that tunes nothing,
+    // would only be noticed by its speed.
+    let usable = config.device.provider().map_err(|err| err.message);
+    let usable = usable.and_then(|provider| {
+        check_kernel_tuning(&config, provider.as_ref())
+            .map_err(|reason| format!("--kernel-tuning: {reason}"))
+    });
+    if let Err(reason) = usable {
+        eprintln!(
+            "magnetar-server cannot use {}: {reason}",
+            config.device.description()
+        );
+        std::process::exit(1);
+    }
     let addr = SocketAddr::new(config.host, config.port);
     let manager = ModelManager::new(config);
     let app = build_router(manager);

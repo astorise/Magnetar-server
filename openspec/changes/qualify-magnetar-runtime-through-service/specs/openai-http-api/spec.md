@@ -11,7 +11,7 @@
 
 #### Scenario: Streaming chat completion via SSE
 - **WHEN** a client sends `POST /v1/chat/completions` with `stream: true`
-- **THEN** the server SHALL return `Content-Type: text/event-stream` emitting `data: <chat.completion.chunk JSON>\n\n` events as tokens are produced, terminated by `data: [DONE]\n\n`, and SHALL carry the request's runtime session id in the `x-magnetar-session-id` response header
+- **THEN** the server SHALL return `Content-Type: text/event-stream` emitting `data: <chat.completion.chunk JSON>\n\n` events as tokens are produced, terminated by `data: [DONE]\n\n`, and SHALL carry the request's session id in the `x-magnetar-session-id` response header
 
 #### Scenario: Client disconnect cancels generation
 - **WHEN** a streaming client closes the HTTP connection mid-generation

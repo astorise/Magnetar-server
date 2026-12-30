@@ -1,8 +1,9 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use magnetar_runtime::FirstNativeRuntimeError;
 use magnetar_runtime::output_constraints::OutputConstraintError;
+use magnetar_runtime::production_model_ingestion::ProductionIngestionError;
+use magnetar_runtime::{E2eConformanceError, FirstNativeRuntimeError, InferenceApiError};
 use serde::Serialize;
 
 /// OpenAI-compatible JSON error envelope.
@@ -102,6 +103,41 @@ impl ApiError {
             _ => "invalid_output_constraint",
         };
         Self::bad_request(code, error.to_string())
+    }
+
+    /// A checkpoint the loader refuses: a missing or malformed part.
+    pub fn from_ingestion_error(error: ProductionIngestionError) -> Self {
+        Self::bad_request("artifact-invalid", error.to_string())
+    }
+
+    /// A checkpoint the Runtime cannot build a model from.
+    pub fn from_conformance_error(error: E2eConformanceError) -> Self {
+        Self::bad_request("artifact-invalid", error.to_string())
+    }
+
+    /// An error of a checkpoint's load or generation.
+    pub fn from_inference_error(error: InferenceApiError) -> Self {
+        let message = error.to_string();
+        match error {
+            InferenceApiError::ModelResolutionFailed { .. }
+            | InferenceApiError::ModelLoadingFailed { .. }
+            | InferenceApiError::WeightContentDigestMismatch { .. }
+            | InferenceApiError::WeightShapeOrDtypeMismatch { .. } => {
+                Self::bad_request("artifact-invalid", message)
+            }
+            InferenceApiError::TokenizationFailed { .. }
+            | InferenceApiError::GenerationRejected { .. }
+            | InferenceApiError::StopConditionInvalid { .. }
+            | InferenceApiError::Unsupported { .. } => {
+                Self::bad_request("generation-rejected", message)
+            }
+            InferenceApiError::MemoryAdmissionFailed { .. }
+            | InferenceApiError::ProviderUnavailable { .. }
+            | InferenceApiError::DeviceUnavailable { .. } => {
+                Self::service_unavailable("provider-unavailable", message)
+            }
+            _ => Self::internal("generation-failed", message),
+        }
     }
 
     pub fn from_runtime_error(error: FirstNativeRuntimeError) -> Self {
