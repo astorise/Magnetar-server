@@ -1548,7 +1548,7 @@ dependencies = [
 [[package]]
 name = "magnetar-provider-cpu"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar-provider-CPU?rev=d1f12555ff750ca4f064aaf33b0a379df5ceb06f#d1f12555ff750ca4f064aaf33b0a379df5ceb06f"
+source = "git+https://github.com/astorise/Magnetar-provider-CPU?rev=094deb37cc36eb8d6d414b642d74af7642072097#094deb37cc36eb8d6d414b642d74af7642072097"
 dependencies = [
  "magnetar-core",
  "magnetar-graph",
