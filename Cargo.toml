@@ -13,7 +13,7 @@ clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "61348f1be03ad728ecdc10277c9075d0a1a6ea64" }
 magnetar-provider-cpu = { git = "https://github.com/astorise/Magnetar-provider-CPU", rev = "d1f12555ff750ca4f064aaf33b0a379df5ceb06f" }
-magnetar-provider-cuda = { git = "https://github.com/astorise/Magnetar-provider-CUDA", rev = "cd17c3f16e845a2e3ce14f68d7ac9f1d8b376e1d", optional = true }
+magnetar-provider-cuda = { git = "https://github.com/astorise/Magnetar-provider-CUDA", rev = "8ce599c31cde83057dc6d440d3b407c41d4db4f7", optional = true }
 magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "f75aa1af2a5565fe4ddcaf04a09d686955c67ec5" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
