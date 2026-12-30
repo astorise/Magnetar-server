@@ -6,7 +6,7 @@
 - Pin log: `35452b18` → `8517bcd8` (head of Magnetar PR #798, on top of PRs #783, #787 and #788: kernel signatures and evidence read from files). The Qwen Component is the same.
 - Pin log: `8517bcd8` → `f8d96d36` (Magnetar `main` at PR #798). The Qwen Component and the module pins are the same.
 - Pin log: `f8d96d36` → `d210df4c` (head of Magnetar PR #803: the result of a generation names its session). The Qwen Component and the module pins are the same.
-- Pin log: `d210df4c` → `cb633aad` (head of Magnetar PR #813: sessions served as they arrive). The Qwen Component and the module pins are the same.
+- Pin log: `d210df4c` → `2f8fbd75` (Magnetar `main` at PR #813: sessions served as they arrive, and a request that finds the Device full begins again later). The Qwen Component is the same. The CUDA Provider moves to `7b4a706` (branch `claude/report-a-full-device`), which tells a full Device from any other failure.
 
 ## 2. A05 conformance through the service (Magnetar `connect-production-cli-and-service`)
 - [x] 2.1 Positive: N=4 concurrent chat requests on one resident model each return a complete, distinct completion, and `active_requests` settles to 0 (`tests/service_conformance.rs`). Reference CPU and the Qwen fixture only. On a checkpoint: `concurrent_requests_keep_their_answers_and_their_sessions` (`tests/checkpoint_service.rs`) compares six answers, greedy and sampled, streamed or not, with those of the Runtime's API. It passes on a tiny checkpoint in CI, and on `Qwen2.5-0.5B-Instruct` on the CPU (run by hand with `MAGNETAR_TEST_CHECKPOINT`).
