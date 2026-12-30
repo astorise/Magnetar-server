@@ -359,6 +359,35 @@ pub struct ModelManager {
     cancelled_requests: AtomicU64,
     cancelled_session_ids: Mutex<VecDeque<String>>,
     recent_generations: Mutex<VecDeque<GenerationRecord>>,
+    /// Test builds only: held by the next fixture worker, see [`FixtureGate`].
+    #[cfg(test)]
+    fixture_gate: Mutex<Option<FixtureGate>>,
+}
+
+/// Test builds only: the next fixture worker reports that it has entered,
+/// then waits until the test releases it, and reports when it has ended.
+#[cfg(test)]
+struct FixtureGate {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+    finished: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(test)]
+impl FixtureGate {
+    fn hold(&self) {
+        let _ = self.entered.send(());
+        // A dropped release sender lets the worker go too.
+        let _ = self.release.recv();
+    }
+}
+
+/// Sent when the worker ends, after its [`Claim`] is released.
+#[cfg(test)]
+impl Drop for FixtureGate {
+    fn drop(&mut self) {
+        let _ = self.finished.send(());
+    }
 }
 
 /// The checkpoint a reference names: a direct child of the model directory. A
@@ -404,6 +433,8 @@ impl ModelManager {
             cancelled_requests: AtomicU64::new(0),
             cancelled_session_ids: Mutex::default(),
             recent_generations: Mutex::default(),
+            #[cfg(test)]
+            fixture_gate: Mutex::default(),
         });
         if let Some(default_model) = config.default_model
             && let Err(err) = manager.load_model(&default_model)
@@ -674,8 +705,20 @@ impl ModelManager {
         let parameters = chat_turn_parameters(request.constraint.clone())?;
         let (claim, checkpoint) = self.claim(&model_ref).await?;
         let Some(checkpoint) = checkpoint else {
+            #[cfg(test)]
+            let gate = self
+                .fixture_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             return on_blocking_thread(move || {
+                #[cfg(test)]
+                let _gate = gate;
                 let _claim = claim;
+                #[cfg(test)]
+                if let Some(gate) = &_gate {
+                    gate.hold();
+                }
                 generate_with_fixture(&model_ref, request.prompt.flattened(), parameters)
             })
             .await;
@@ -934,6 +977,9 @@ fn generate_with_fixture(
         }
     }
 }
+
+#[cfg(test)]
+mod permit_tests;
 
 #[cfg(test)]
 mod tests {

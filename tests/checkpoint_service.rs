@@ -589,11 +589,12 @@ async fn keep_their_answers_and_their_sessions(together: usize) {
     }
     drop(endless);
 
+    // The cancellation is recorded by a task of its own, after the client left.
     let gone = json!([left]);
     let system = wait_for_system(
         &app,
         |system| system["active_requests"] == 0 && system["cancelled_session_ids"] == gone,
-        "the end",
+        "the cancellation of the client that left",
     )
     .await;
     let generations = system["recent_generations"].as_array().unwrap();
@@ -605,10 +606,54 @@ async fn keep_their_answers_and_their_sessions(together: usize) {
         let generation = of_it.next().expect("its generation");
         assert!(of_it.next().is_none(), "{generations:?}");
         assert_eq!(generation["cancelled"], *session == left);
-        answered_in.insert(generation["runtime_session_id"].as_str().unwrap());
+        let runtime = generation["runtime_session_id"].as_str().unwrap();
+        // The Runtime's own form, from its process-wide counter. A random id
+        // of this server would not have it.
+        assert!(
+            runtime
+                .strip_prefix("session-")
+                .is_some_and(|number| number.parse::<u64>().is_ok()),
+            "not a Runtime session id: {runtime}"
+        );
+        answered_in.insert(runtime);
     }
     assert_eq!(answered_in.len(), all, "one each: {generations:?}");
     assert_eq!(generations.len(), all);
+}
+
+/// Thirty-three generations: the first is forgotten, and the other 32 are
+/// listed in the order they ended, the latest last.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_32_generations_are_listed_in_order() {
+    let dir = ModelDir::new("remembered");
+    let app = dir.app();
+    let mut sessions = Vec::new();
+    for _ in 0..33 {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "/v1/chat/completions",
+                chat_body(json!({"max_tokens": 1})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        sessions.push(
+            response.headers()["x-magnetar-session-id"]
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        response.into_body().collect().await.unwrap();
+    }
+    let system = get(&app, "/api/system").await;
+    let listed: Vec<String> = system["recent_generations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|generation| generation["session_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(listed, sessions[1..]);
 }
 
 /// A client that stops reading holds its own stream, not the model.

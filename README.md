@@ -62,13 +62,14 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 
 ### Answering several requests at once
 
-Up to four requests of a checkpoint advance together, one token each in turn. `--max-active-sessions` sets another number; with 1, each answer ends before the next one starts:
+Up to four requests of a checkpoint advance together, one token each at a time. `--max-active-sessions` sets another number; with 1, each answer ends before the next one starts:
 
 ```bash
 magnetar-server --model-dir ~/models --max-active-sessions 1
 ```
 
-- The first token of a request does not wait for the end of the answers before it. The model computes as much as one request at a time would, so each answer is slower while others run, and no more tokens come out per second.
+- The first token of a request does not wait for the end of the answers before it.
+- Where the model allows it, one computation gives the next token of every answer in progress. The clients together then get more tokens per second, though each gets fewer than alone. `GET /api/models/status` says how many answers one computation advances (`decode_passes.answers`), and why when it is one (`alone_because`). So does the log when the checkpoint is loaded.
 - A long prompt is read 256 tokens at a time, so that the other answers go on between two parts. A model that cannot do that (recurrent state, for example) reads each prompt in one go.
 - Among the requests that wait, those that stream go first. A request that waited long enough passes anyway.
 - Each request being answered has its own memory for its prompt and its answer (about 25 KB per token for `Qwen2.5-0.5B-Instruct`), reserved for its whole `max_tokens`. When a GPU has no room for one more, the request waits until another ends. In host memory nothing is refused: count what four requests can take, or allow fewer.
@@ -84,6 +85,15 @@ Measured with `Qwen2.5-0.5B-Instruct`, one run each unless said otherwise:
 | A lone client's first token, 720-token prompt, RTX 3060 | 76 ms | 96 ms |
 | The same with 2,080 tokens | 479 ms | 307 ms |
 | A lone client's 676-token prompt on four cloud cores (median of 5) | 3.5 s | 4.2 s |
+
+Pieces of text per second for all clients together, long answers, medians of 5:
+
+| Clients | RTX 3060, in turn | RTX 3060, one computation | Four cloud cores, in turn | Four cloud cores, one computation |
+|---|---|---|---|---|
+| 1 | 233 | 232 | 31 | 34 |
+| 2 | 235 | 305 | 29 | 47 |
+| 4 | 234 | 463 | 30 | 81 |
+| 8 | 184 | 474 | 27 | 105 |
 
 ### Running on an NVIDIA GPU
 
@@ -137,8 +147,8 @@ magnetar-server --model-dir ~/models --device cuda --kernel-tuning /srv/kernels/
 
 ### Sessions, Cancellation & Admission
 
-- Every inference request executes through its own `magnetar-runtime` session, which its answer names in the `x-magnetar-session-id` header, as the logs do. A request to a checkpoint may wait for others, and the Runtime opens its session only then: the header has an id of the server, and `recent_generations` in `GET /api/system` gives the Runtime's `runtime_session_id` for the last 32 generations, with `cancelled` when the client had left.
-- Dropping a streaming connection mid-generation cancels that runtime session; a checkpoint stops at its next token, and does so for a non-streaming request too. Cancelled streams are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`.
+- Every inference request executes through its own `magnetar-runtime` session, which its answer names in the `x-magnetar-session-id` header, as the logs do. A request to a checkpoint may wait for others, and the Runtime opens its session only then: the header has an id of the server, and `recent_generations` in `GET /api/system` gives the Runtime's `runtime_session_id` for the last 32 generations that the Runtime answered, with `cancelled` when the client had left. A generation that fails has no entry, because its Runtime session id is not returned with the error. A request whose client left while it was queued has no entry either, since the Runtime never opened its session: a stream of it is counted in `cancelled_session_ids`, a non-streaming one is counted nowhere. Each generation on a checkpoint that ends logs `generation ended` at INFO, with both ids, `cancelled` and the model.
+- Dropping a streaming connection mid-generation cancels that runtime session; a checkpoint stops at its next token, and does so for a non-streaming request too. Cancelled streams are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`. These counters do not count a non-streaming request whose client left: it is marked `cancelled: true` in `recent_generations` only.
 - With `--max-concurrent-requests N`, inference requests beyond `N` in flight are rejected with HTTP `429` and an OpenAI error envelope.
 
 ### Output constraints
