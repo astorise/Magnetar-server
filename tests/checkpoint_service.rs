@@ -201,6 +201,27 @@ async fn a_loaded_checkpoint_answers_without_its_files() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 
+/// An operator is told whether the answers of a checkpoint share a computation,
+/// and why when they do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_checkpoint_says_whether_its_answers_share_passes() {
+    for (sessions, expected) in [
+        (3, json!({"answers": 3})),
+        (
+            1,
+            json!({"answers": 1, "alone_because": "the server answers one request at a time"}),
+        ),
+    ] {
+        let dir = ModelDir::new(&format!("passes-{sessions}"));
+        let app = dir.app_answering(sessions);
+        let before = status_of(&app, MODEL).await.expect("listed");
+        assert!(before.get("decode_passes").is_none(), "{before}");
+        send(&app, request("/api/models/load", json!({"model": MODEL}))).await;
+        let after = status_of(&app, MODEL).await.expect("loaded");
+        assert_eq!(after["decode_passes"], expected);
+    }
+}
+
 /// A request loads the checkpoint it names, once for several requests.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_requests_load_the_checkpoint_once_and_all_answer() {
