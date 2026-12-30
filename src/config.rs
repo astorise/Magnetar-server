@@ -66,6 +66,16 @@ pub struct ServerConfig {
         value_parser = parse_positive_usize
     )]
     pub max_concurrent_requests: Option<usize>,
+
+    /// How many requests of one checkpoint advance together, each by a token at
+    /// a time. The others wait.
+    #[arg(
+        long,
+        env = "MAGNETAR_MAX_ACTIVE_SESSIONS",
+        default_value_t = 1,
+        value_parser = parse_positive_usize
+    )]
+    pub max_active_sessions: usize,
 }
 
 fn parse_positive_usize(raw: &str) -> Result<usize, String> {
@@ -91,6 +101,7 @@ impl Default for ServerConfig {
             cors_origins: None,
             idle_timeout_secs: None,
             max_concurrent_requests: None,
+            max_active_sessions: 1,
         }
     }
 }

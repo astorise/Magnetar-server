@@ -20,6 +20,7 @@ cargo run --release
 | `--kernel-tuning` | `MAGNETAR_KERNEL_TUNING` | *(none)* | File naming kernels to try on one checkpoint while it has no request (see [Trying kernels while idle](#trying-kernels-while-idle)) |
 | `--default-model` | `MAGNETAR_DEFAULT_MODEL` | *(none)* | Pre-load a model at startup (e.g. `qwen-test`), before the server listens |
 | `--cors-origins` | `MAGNETAR_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
+| `--max-active-sessions` | `MAGNETAR_MAX_ACTIVE_SESSIONS` | `1` | Requests that one checkpoint answers at once; the others wait (see [Answering several requests at once](#answering-several-requests-at-once)) |
 | `--max-concurrent-requests` | `MAGNETAR_MAX_CONCURRENT_REQUESTS` | *(unbounded)* | Max concurrent inference requests before `429` (`rate_limit_error` / `admission_limit_exceeded`) |
 
 ### Example Requests
@@ -55,9 +56,25 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 - Loading ends with the generation of one token, so that a checkpoint reported as loaded can answer. One that is incomplete, malformed or of an unsupported architecture is refused with a `400`. The bundled Model Component runs the Qwen2, Qwen2-MoE, Qwen3.5 and Qwen4-exp families; `Qwen2.5-0.5B-Instruct` is the one tried so far.
 - The operator vouches for the content of `--model-dir`: every checkpoint in it is trusted. A request can only name a direct subdirectory.
 - Without `--device cuda`, a checkpoint runs on the optimized CPU Provider, on every hardware thread (`MAGNETAR_CPU_THREADS` sets another number). On four cloud cores, `Qwen2.5-0.5B-Instruct` takes about 7 s to load, 1.5 GB of memory and 30 ms per token.
-- A model runs one generation at a time, in the order of the requests; the others wait. `--max-concurrent-requests` bounds how many.
+- A model answers one request at a time unless `--max-active-sessions` allows more; the others wait. `--max-concurrent-requests` bounds how many.
 - `max_tokens` (512 when absent), `temperature`, `top_p`, `seed` and `stop` are followed. The answer is greedy when `temperature` is absent or `0`; otherwise it changes from one request to the next unless `seed` is set. The other defaults of `generation_config.json` are not applied, only its end tokens.
 - `/v1/embeddings` refuses a checkpoint: the Runtime computes no embeddings.
+
+### Answering several requests at once
+
+By default a checkpoint finishes an answer before it starts the next one. With `--max-active-sessions 4`, up to four requests advance together, one token each in turn:
+
+```bash
+magnetar-server --model-dir ~/models --max-active-sessions 4
+```
+
+- The first token of a request no longer waits for the end of the answers before it. The model computes as much as before, so each answer is slower while others run, and no more tokens come out per second.
+- A long prompt is read 256 tokens at a time, so that the other answers go on between two parts. A model that cannot do that (recurrent state, for example) reads each prompt in one go.
+- Among the requests that wait, those that stream go first. A request that waited long enough passes anyway.
+- Each request being answered has its own memory for its prompt and its answer. When the device has no room for one more, the request waits until another ends.
+- An answer does not depend on the others.
+
+On four cloud cores with `Qwen2.5-0.5B-Instruct`, a second client that arrives during a 150-token answer gets its first token after 0.2 s with `--max-active-sessions 2`, against 3.9 s without. It has not been measured on a GPU.
 
 ### Running on an NVIDIA GPU
 

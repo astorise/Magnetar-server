@@ -168,10 +168,10 @@ fn publisher_key() -> SigningKey {
 
 /// A directory with a checkpoint, a kernel for its norms and what the operator
 /// writes to have it tried. Removed with the value.
-struct Files(PathBuf);
+pub(super) struct Files(PathBuf);
 
 impl Files {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
             "magnetar-server-tuning-{}",
             uuid::Uuid::new_v4().simple()
@@ -270,12 +270,12 @@ impl Files {
 
     /// One at a time: what a tuning allows holds for the whole process, and the
     /// tests allow different things.
-    fn load(&self, tuning: Option<&KernelTuning>) -> Checkpoint {
+    pub(super) fn load(&self, tuning: Option<&KernelTuning>) -> Checkpoint {
         static LOADS: Mutex<()> = Mutex::new(());
         let _alone = LOADS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Checkpoint::load(&self.0.join("model"), || Ok(provider()), tuning).expect("it loads")
+        Checkpoint::load(&self.0.join("model"), || Ok(provider()), tuning, 1).expect("it loads")
     }
 }
 
@@ -297,6 +297,7 @@ fn ask(queue: &jobs::Sender<Job>) -> StreamReceiver {
     let claim = Claim::unmanaged();
     let job = Job {
         request,
+        profile: QosProfile::Interactive,
         events,
         claim,
     };
@@ -527,12 +528,12 @@ fn a_kernel_is_tuned_on_a_gpu() {
         texts
     };
     let pause = Duration::from_millis(50);
-    let mut untuned = Checkpoint::load(&directory, open, None).expect("it loads");
+    let mut untuned = Checkpoint::load(&directory, open, None, 1).expect("it loads");
     let expected = answers(&mut untuned, pause);
     assert!(expected.iter().all(|answer| answer == &expected[0]));
     untuned.model.unload().expect("unloads");
 
-    let mut checkpoint = Checkpoint::load(&directory, open, Some(&tuning)).expect("it loads");
+    let mut checkpoint = Checkpoint::load(&directory, open, Some(&tuning), 1).expect("it loads");
     assert!(checkpoint.tuning.is_some(), "the Runtime takes the kernel");
     assert_eq!(
         answers(&mut checkpoint, pause),
