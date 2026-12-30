@@ -3,9 +3,12 @@
 //! and with made-up weights, on the CPU Provider. They prove the serving
 //! path, not the quality or the speed of a real model.
 
+#[path = "support/runtime_api.rs"]
+mod runtime_api;
 mod support;
 
 use clap::ValueEnum as _;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,10 +17,12 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use magnetar_runtime::GenerationParameters;
 use magnetar_server::build_router;
 use magnetar_server::config::ServerConfig;
 use magnetar_server::device::Device;
 use magnetar_server::model_manager::ModelManager;
+use runtime_api::RuntimeApi;
 use serde_json::{Value, json};
 use support::{VOCABULARY, write_checkpoint};
 use tower::ServiceExt;
@@ -71,11 +76,16 @@ fn request(path: &str, body: Value) -> Request<Body> {
         .unwrap()
 }
 
+fn merge(into: &mut Value, from: Value) {
+    let Value::Object(from) = from else {
+        panic!("not an object: {from}");
+    };
+    into.as_object_mut().unwrap().extend(from);
+}
+
 fn chat_body(options: Value) -> Value {
     let mut body = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
-    body.as_object_mut()
-        .unwrap()
-        .extend(options.as_object().unwrap().clone());
+    merge(&mut body, options);
     body
 }
 
@@ -316,6 +326,156 @@ async fn a_client_that_leaves_stops_its_generation() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// One chat request, and what it means for the Runtime API.
+struct Case {
+    prompt: &'static str,
+    options: Value,
+    parameters: GenerationParameters,
+}
+
+/// Greedy and sampled requests, half of them streamed.
+fn cases(prompts: &[&'static str], max_tokens: usize) -> Vec<Case> {
+    prompts
+        .iter()
+        .enumerate()
+        .map(|(index, prompt)| {
+            let mut options = json!({"max_tokens": max_tokens, "stream": index % 4 < 2});
+            let mut parameters = GenerationParameters::greedy();
+            if index % 2 == 1 {
+                let sampled = json!({"temperature": 1.5, "top_p": 0.75, "seed": index});
+                merge(&mut options, sampled);
+                parameters.temperature = 1.5;
+                parameters.top_p = Some(0.75);
+                parameters.seed = Some(index as u64);
+                parameters.greedy = false;
+                parameters.sampling_enabled = true;
+            }
+            Case {
+                prompt,
+                options,
+                parameters,
+            }
+        })
+        .collect()
+}
+
+/// Each of several requests in flight gets the answer that the Runtime API
+/// gives to it alone, and is attributed to a Runtime session of its own. So is
+/// the one whose client leaves meanwhile. One more than the server admits is
+/// refused, and gets no session.
+///
+/// `MAGNETAR_TEST_CHECKPOINT` names the directory of a real checkpoint to use
+/// in place of the tiny one.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_requests_keep_their_answers_and_their_sessions() {
+    let (_tiny, checkpoint, long, cases) = match std::env::var_os("MAGNETAR_TEST_CHECKPOINT") {
+        Some(checkpoint) => {
+            let prompts = [
+                "Name three primary colours.",
+                "Write a sentence about the sea.",
+                "What is the capital of Japan?",
+                "Tell me about your favourite animal.",
+                "Count from one to ten.",
+                "Invent a name for a boat.",
+            ];
+            (None, checkpoint.into(), 2000, cases(&prompts, 24))
+        }
+        None => {
+            let tiny = ModelDir::new("sessions");
+            let checkpoint = tiny.checkpoint();
+            let prompts = ["hi", "wo", "ld", "a", "b", "c"];
+            (Some(tiny), checkpoint, 1_000_000, cases(&prompts, 12))
+        }
+    };
+    let (alone, cases) = tokio::task::spawn_blocking({
+        let checkpoint = checkpoint.clone();
+        move || {
+            let mut api = RuntimeApi::load(&checkpoint, device().provider().unwrap());
+            let answer = |case: &Case| {
+                let max_tokens = case.options["max_tokens"].as_u64().unwrap() as usize;
+                api.chat(case.prompt, case.parameters.clone(), max_tokens)
+            };
+            let answers: Vec<String> = cases.iter().map(answer).collect();
+            (answers, cases)
+        }
+    })
+    .await
+    .unwrap();
+    let distinct: BTreeSet<_> = alone.iter().collect();
+    assert_eq!(distinct.len(), cases.len(), "tells them apart: {alone:?}");
+
+    let all = cases.len() + 1;
+    let app = build_router(ModelManager::new(ServerConfig {
+        model_dir: Some(checkpoint.parent().unwrap().into()),
+        device: device(),
+        max_concurrent_requests: Some(all),
+        ..ServerConfig::default()
+    }));
+    let model = checkpoint.file_name().unwrap().to_str().unwrap();
+    let ask = |prompt: &str, options: &Value| {
+        let messages = json!([{"role": "user", "content": prompt}]);
+        let mut body = json!({"model": model, "messages": messages});
+        merge(&mut body, options.clone());
+        let answer = app.clone().oneshot(request("/v1/chat/completions", body));
+        async move {
+            let answer = answer.await.unwrap();
+            assert_eq!(answer.status(), StatusCode::OK);
+            let session = &answer.headers()["x-magnetar-session-id"];
+            (session.to_str().unwrap().to_string(), answer.into_body())
+        }
+    };
+    let endless = json!({"max_tokens": long, "stream": true});
+    let (left, mut body) = ask(cases[0].prompt, &endless).await;
+    body.frame().await.expect("a first event").unwrap();
+    let waiting: Vec<_> = cases
+        .iter()
+        .map(|case| {
+            let answer = ask(case.prompt, &case.options);
+            let streamed = case.options["stream"] == true;
+            tokio::spawn(async move {
+                let (session, body) = answer.await;
+                let bytes = body.collect().await.unwrap().to_bytes();
+                let body = std::str::from_utf8(&bytes).unwrap();
+                let text = if streamed {
+                    events_of(body)
+                        .iter()
+                        .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+                        .collect()
+                } else {
+                    text_of(&serde_json::from_str(body).unwrap()).to_string()
+                };
+                (session, text)
+            })
+        })
+        .collect();
+    wait_for_system(&app, |system| system["active_requests"] == all, "them all").await;
+    let (status, refused) = chat(&app, json!({"model": model})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+    drop(body);
+    let mut sessions = vec![left.clone()];
+    for (answer, alone) in waiting.into_iter().zip(alone) {
+        let (session, text) = answer.await.unwrap();
+        assert_eq!(text, alone);
+        sessions.push(session);
+    }
+
+    let system = get(&app, "/api/system").await;
+    assert_eq!(system["cancelled_session_ids"], json!([left]));
+    let generations = system["recent_generations"].as_array().unwrap();
+    let mut answered_in = BTreeSet::new();
+    for session in &sessions {
+        let mut of_it = generations
+            .iter()
+            .filter(|generation| generation["session_id"] == session.as_str());
+        let generation = of_it.next().expect("its generation");
+        assert!(of_it.next().is_none(), "{generations:?}");
+        assert_eq!(generation["cancelled"], *session == left);
+        answered_in.insert(generation["runtime_session_id"].as_str().unwrap());
+    }
+    assert_eq!(answered_in.len(), all, "one each: {generations:?}");
+    assert_eq!(generations.len(), all);
+}
+
 /// A client that stops reading holds its own stream, not the model.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_stops_reading_does_not_block_the_model() {
@@ -458,6 +618,34 @@ async fn a_checkpoint_without_a_chat_template_only_completes() {
     .unwrap();
     let (status, body) = chat(&app, json!({"max_tokens": 3})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A checkpoint elsewhere on the machine is not served, however it is named.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_model_directory_is_served() {
+    let dir = ModelDir::new("authorized");
+    let elsewhere = ModelDir::new("elsewhere");
+    let path = elsewhere.checkpoint();
+    let from_dir = |prefix: &str| {
+        let sibling = elsewhere.0.file_name().unwrap().to_str().unwrap();
+        format!("{prefix}../{sibling}/{MODEL}")
+    };
+    let app = dir.app();
+    for model in [
+        path.to_str().unwrap().to_string(),
+        format!("file://{}", path.display()),
+        from_dir(""),
+        from_dir(&format!("{MODEL}/../")),
+    ] {
+        let load = request("/api/models/load", json!({"model": model}));
+        let (status, body) = send(&app, load).await;
+        assert!(status.is_client_error(), "{model}: {status} {body}");
+        let (status, body) = chat(&app, json!({"model": model})).await;
+        assert!(status.is_client_error(), "{model}: {status} {body}");
+    }
+    let system = get(&app, "/api/system").await;
+    assert_eq!(system["loaded_models"], 0);
+    assert_eq!(system["recent_generations"], json!([]));
 }
 
 /// What cannot be served is refused, and nothing is kept loaded.

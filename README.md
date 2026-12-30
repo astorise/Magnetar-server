@@ -111,8 +111,8 @@ magnetar-server --model-dir ~/models --device cuda --kernel-tuning /srv/kernels/
 
 ### Sessions, Cancellation & Admission
 
-- Every inference request executes through its own `magnetar-runtime` session. Streaming responses carry that session id in the `x-magnetar-session-id` header, and lifecycle events are logged with it. For a checkpoint, whose session the Runtime does not name, the server makes the id.
-- Dropping a streaming connection mid-generation cancels that runtime session; a checkpoint stops at its next token, and does so for a non-streaming request too. Cancellations are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`.
+- Every inference request executes through its own `magnetar-runtime` session, which its answer names in the `x-magnetar-session-id` header, as the logs do. A request to a checkpoint may wait for others, and the Runtime opens its session only then: the header has an id of the server, and `recent_generations` in `GET /api/system` gives the Runtime's `runtime_session_id` for the last 32 generations, with `cancelled` when the client had left.
+- Dropping a streaming connection mid-generation cancels that runtime session; a checkpoint stops at its next token, and does so for a non-streaming request too. Cancelled streams are counted in `GET /api/system` (`cancelled_requests`, `cancelled_session_ids`) and exposed as `magnetar_server_cancelled_requests_total` in `GET /metrics`.
 - With `--max-concurrent-requests N`, inference requests beyond `N` in flight are rejected with HTTP `429` and an OpenAI error envelope.
 
 ### Output constraints
