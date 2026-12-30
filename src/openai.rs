@@ -17,8 +17,18 @@ use crate::error::ApiError;
 use crate::model_manager::{ModelManager, TurnPrompt, TurnRequest};
 use crate::resident_model::{StreamItem, StreamReceiver, model_failed};
 
-/// Response header carrying the runtime session id a stream executes through.
+/// Response header naming the session of a request, as `/api/system` does.
 const SESSION_ID_HEADER: HeaderName = HeaderName::from_static("x-magnetar-session-id");
+
+fn with_session_id(session_id: &str, response: impl IntoResponse) -> Result<Response, ApiError> {
+    let session_id = HeaderValue::from_str(session_id).map_err(|_| {
+        ApiError::internal(
+            "invalid_session_id",
+            "runtime session id is not a valid header value",
+        )
+    })?;
+    Ok(([(SESSION_ID_HEADER, session_id)], response).into_response())
+}
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -378,19 +388,8 @@ pub async fn chat_completions(
             },
         );
 
-        let mut response = Sse::new(sse_stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
-        response.headers_mut().insert(
-            SESSION_ID_HEADER,
-            HeaderValue::from_str(&session_id).map_err(|_| {
-                ApiError::internal(
-                    "invalid_session_id",
-                    "runtime session id is not a valid header value",
-                )
-            })?,
-        );
-        Ok(response)
+        let response = Sse::new(sse_stream).keep_alive(KeepAlive::default());
+        with_session_id(&session_id, response)
     } else {
         let completion = manager.generate(&req.model, turn).await?;
         let response = ChatCompletionResponse {
@@ -413,7 +412,7 @@ pub async fn chat_completions(
                     + completion.finished.completion_tokens,
             },
         };
-        Ok(Json(response).into_response())
+        with_session_id(&completion.session_id, Json(response))
     }
 }
 
@@ -538,19 +537,8 @@ pub async fn completions(
             },
         );
 
-        let mut response = Sse::new(sse_stream)
-            .keep_alive(KeepAlive::default())
-            .into_response();
-        response.headers_mut().insert(
-            SESSION_ID_HEADER,
-            HeaderValue::from_str(&session_id).map_err(|_| {
-                ApiError::internal(
-                    "invalid_session_id",
-                    "runtime session id is not a valid header value",
-                )
-            })?,
-        );
-        Ok(response)
+        let response = Sse::new(sse_stream).keep_alive(KeepAlive::default());
+        with_session_id(&session_id, response)
     } else {
         let completion = manager.generate(&req.model, turn).await?;
         let response = CompletionResponse {
@@ -570,7 +558,7 @@ pub async fn completions(
                     + completion.finished.completion_tokens,
             },
         };
-        Ok(Json(response).into_response())
+        with_session_id(&completion.session_id, Json(response))
     }
 }
 
