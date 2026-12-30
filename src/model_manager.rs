@@ -20,8 +20,8 @@ use crate::device::Device;
 use crate::error::ApiError;
 use crate::kernel_tuning::check_device;
 use crate::resident_model::{
-    CheckpointRequest, Finished, ModelHandle, ResidentModel, StreamItem, StreamReceiver,
-    model_failed,
+    CheckpointRequest, DecodePasses, Finished, ModelHandle, ResidentModel, StreamItem,
+    StreamReceiver, model_failed,
 };
 
 /// The built-in test model, always available.
@@ -65,6 +65,9 @@ pub struct ResidentModelInfo {
     pub last_used_at: Option<u64>,
     pub active_requests: u64,
     pub provider: String,
+    /// `None` for the test model and for a checkpoint that is not loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_passes: Option<DecodePasses>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -228,6 +231,8 @@ impl ResidentEntry {
             loaded_at: Some(self.loaded_at),
             last_used_at: Some(self.last_used_at),
             active_requests: self.active_requests,
+            decode_passes: (self.checkpoint.as_ref())
+                .map(|checkpoint| checkpoint.handle().decode_passes().clone()),
             ..ResidentModelInfo::unloaded(id, device)
         }
     }
@@ -247,6 +252,7 @@ impl ResidentModelInfo {
                 device.provider_id()
             }
             .to_string(),
+            decode_passes: None,
         }
     }
 }
@@ -490,7 +496,15 @@ impl ModelManager {
                     tuning,
                     self.config.max_active_sessions,
                 )?;
-                tracing::info!(model = %model_ref, seconds = started.elapsed().as_secs_f32(), "checkpoint loaded");
+                let handle = checkpoint.handle();
+                let passes = handle.decode_passes();
+                tracing::info!(
+                    model = %model_ref,
+                    seconds = started.elapsed().as_secs_f32(),
+                    answers_per_pass = passes.answers,
+                    alone_because = passes.alone_because,
+                    "checkpoint loaded"
+                );
                 Some(checkpoint)
             }
             None => {

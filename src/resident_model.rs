@@ -28,7 +28,7 @@ use magnetar_runtime::{
     Provider, StopConditions, TokenId, production_model_fixture,
     register_inference_component_artifact,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::error::ApiError;
@@ -98,7 +98,46 @@ pub struct ResidentModel {
 #[derive(Clone)]
 pub struct ModelHandle {
     jobs: jobs::Sender<Job>,
+    traits: Traits,
+}
+
+/// What is known of a checkpoint once it is loaded.
+#[derive(Clone)]
+struct Traits {
     has_chat_template: bool,
+    decode_passes: DecodePasses,
+}
+
+/// Whether the answers in progress advance in one computation, which gives more
+/// tokens per second than one computation each.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct DecodePasses {
+    /// The most answers that one computation advances.
+    pub answers: usize,
+    /// Why it is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alone_because: Option<String>,
+}
+
+impl DecodePasses {
+    /// For a server that answers `sessions` requests at once.
+    fn of(model: &ProductionLoadedModel, sessions: usize) -> Self {
+        let shared = if sessions > 1 {
+            model.sessions_per_decode_pass()
+        } else {
+            Err("the server answers one request at a time".into())
+        };
+        match shared {
+            Ok(most) => Self {
+                answers: most.min(sessions),
+                alone_because: None,
+            },
+            Err(reason) => Self {
+                answers: 1,
+                alone_because: Some(reason),
+            },
+        }
+    }
 }
 
 /// The error of a request whose model's thread is gone.
@@ -132,20 +171,20 @@ impl ResidentModel {
                         return Ok(());
                     }
                 };
-                let _ = ready.send(Ok(checkpoint.chat_template.is_some()));
+                let _ = ready.send(Ok(Traits {
+                    has_chat_template: checkpoint.chat_template.is_some(),
+                    decode_passes: DecodePasses::of(&checkpoint.model, sessions),
+                }));
                 let unloaded = checkpoint.serve(queue);
                 return_freed_memory();
                 unloaded
             })
             .map_err(|err| ApiError::internal("thread_spawn_error", err.to_string()))?;
-        let has_chat_template = loaded
+        let traits = loaded
             .recv()
             .map_err(|_| ApiError::internal("model_load_crashed", "loading the model crashed"))??;
         Ok(Self {
-            handle: ModelHandle {
-                jobs,
-                has_chat_template,
-            },
+            handle: ModelHandle { jobs, traits },
             thread,
         })
     }
@@ -166,7 +205,11 @@ impl ModelHandle {
     /// Whether the checkpoint has a chat template, without which it cannot
     /// answer chat messages.
     pub fn has_chat_template(&self) -> bool {
-        self.has_chat_template
+        self.traits.has_chat_template
+    }
+
+    pub fn decode_passes(&self) -> &DecodePasses {
+        &self.traits.decode_passes
     }
 
     /// Queues a request, whose `profile` says how soon its turn comes. The

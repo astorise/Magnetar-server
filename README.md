@@ -21,6 +21,7 @@ cargo run --release
 | `--default-model` | `MAGNETAR_DEFAULT_MODEL` | *(none)* | Pre-load a model at startup (e.g. `qwen-test`), before the server listens |
 | `--cors-origins` | `MAGNETAR_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `--max-active-sessions` | `MAGNETAR_MAX_ACTIVE_SESSIONS` | `4` | Requests that one checkpoint answers at once; the others wait (see [Answering several requests at once](#answering-several-requests-at-once)) |
+| `--max-draft-tokens` | `MAGNETAR_MAX_DRAFT_TOKENS` | `0` | Most tokens of an answer guessed at a time, up to 7; `0` guesses none (see [Guessing the next tokens](#guessing-the-next-tokens)) |
 | `--max-concurrent-requests` | `MAGNETAR_MAX_CONCURRENT_REQUESTS` | *(unbounded)* | Max concurrent inference requests before `429` (`rate_limit_error` / `admission_limit_exceeded`) |
 
 ### Example Requests
@@ -62,13 +63,14 @@ curl http://127.0.0.1:11434/v1/chat/completions \
 
 ### Answering several requests at once
 
-Up to four requests of a checkpoint advance together, one token each in turn. `--max-active-sessions` sets another number; with 1, each answer ends before the next one starts:
+Up to four requests of a checkpoint advance together, one token each at a time. `--max-active-sessions` sets another number; with 1, each answer ends before the next one starts:
 
 ```bash
 magnetar-server --model-dir ~/models --max-active-sessions 1
 ```
 
-- The first token of a request does not wait for the end of the answers before it. The model computes as much as one request at a time would, so each answer is slower while others run, and no more tokens come out per second.
+- The first token of a request does not wait for the end of the answers before it.
+- Where the model allows it, one computation gives the next token of every answer in progress. The clients together then get more tokens per second, though each gets fewer than alone. `GET /api/models/status` says how many answers one computation advances (`decode_passes.answers`), and why when it is one (`alone_because`). So does the log when the checkpoint is loaded.
 - A long prompt is read 256 tokens at a time, so that the other answers go on between two parts. A model that cannot do that (recurrent state, for example) reads each prompt in one go.
 - Among the requests that wait, those that stream go first. A request that waited long enough passes anyway.
 - Each request being answered has its own memory for its prompt and its answer (about 25 KB per token for `Qwen2.5-0.5B-Instruct`), reserved for its whole `max_tokens`. When a GPU has no room for one more, the request waits until another ends. In host memory nothing is refused: count what four requests can take, or allow fewer.
@@ -84,6 +86,39 @@ Measured with `Qwen2.5-0.5B-Instruct`, one run each unless said otherwise:
 | A lone client's first token, 720-token prompt, RTX 3060 | 76 ms | 96 ms |
 | The same with 2,080 tokens | 479 ms | 307 ms |
 | A lone client's 676-token prompt on four cloud cores (median of 5) | 3.5 s | 4.2 s |
+
+Pieces of text per second for all clients together, long answers, medians of 5:
+
+| Clients | RTX 3060, in turn | RTX 3060, one computation | Four cloud cores, in turn | Four cloud cores, one computation |
+|---|---|---|---|---|
+| 1 | 233 | 232 | 31 | 34 |
+| 2 | 235 | 305 | 29 | 47 |
+| 4 | 234 | 463 | 30 | 81 |
+| 8 | 184 | 474 | 27 | 105 |
+
+### Guessing the next tokens
+
+Off by default. With `--max-draft-tokens`, the server guesses the next tokens of an answer from the text so far and checks several in one computation. An answer that copies or repeats text comes faster; the answer itself does not change.
+
+```bash
+magnetar-server --model-dir ~/models --max-draft-tokens 7
+```
+
+- A token is guessed when the last three appeared earlier in the conversation or the answer: rewriting code, quoting, filling a form. A text that repeats nothing gains nothing.
+- It serves a client that is alone. While several answers advance, they share a computation instead, which gains more, and none is guessed.
+- A request with an output constraint is answered without guesses, and so is a model that cannot check them: the log says so (`answered without guesses`).
+- `usage.completion_tokens_details` has the tokens guessed right (`accepted_prediction_tokens`) and wrong (`rejected_prediction_tokens`). Unlike OpenAI's, the wrong ones are not counted in `completion_tokens`.
+
+Tokens per second with `Qwen2.5-0.5B-Instruct` on four cloud cores, medians of 3 (lowest and highest):
+
+| Request | No guess | Up to 4 | Up to 7 |
+|---|---|---|---|
+| Rewrite a Python class | 34.6 (28.9–37.0) | 68.0 (62.7–74.6) | 68.6 (65.1–82.1) |
+| Turn a list into JSON | 33.4 (29.7–33.7) | 36.4 (35.1–37.2) | 35.9 (33.3–40.5) |
+| Write a story | 34.5 (32.7–38.4) | 31.6 (28.7–34.3) | 34.7 (30.1–39.4) |
+| Four of these at once, prompts included | 57.9 (57.4–59.3) | 60.5 (49.3–63.4) | 54.4 (50.5–59.9) |
+
+A client that arrives while the class is being rewritten gets its first token after 267 ms without guesses and 334 ms with up to 7.
 
 ### Running on an NVIDIA GPU
 
