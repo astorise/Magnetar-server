@@ -36,7 +36,8 @@ pub(super) fn serving_policy(
         max_step_tokens: 2 * chunk,
         max_prefill_chunk_tokens: chunk,
         max_active_sessions: sessions,
-        // A request that finds no memory beside others waits for one to end.
+        // Not counted in tokens: the device refuses what does not fit, and a
+        // request refused beside others waits for one of them to end.
         kv_capacity_tokens: NO_LIMIT,
         // Each step's tokens are taken at once.
         stream_capacity: 1,

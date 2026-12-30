@@ -552,7 +552,8 @@ async fn keep_their_answers_and_their_sessions(together: usize) {
             })
         })
         .collect();
-    // Answered together, the first ones may be over before the last ones come.
+    // One at a time, all wait behind the endless one until its client leaves.
+    // Together, it goes on until they are all answered: they run beside it.
     if together == 1 {
         wait_for_system(&app, |system| system["active_requests"] == all, "them all").await;
         let (status, refused) = chat(&app, json!({"model": model})).await;
