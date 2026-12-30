@@ -1,6 +1,10 @@
 use clap::Parser;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::device::Device;
+use crate::kernel_tuning::KernelTuning;
 
 /// Command-line and environment configuration for `magnetar-server`.
 #[derive(Clone, Debug, Parser)]
@@ -22,9 +26,25 @@ pub struct ServerConfig {
     #[arg(long, env = "MAGNETAR_API_KEY")]
     pub api_key: Option<String>,
 
-    /// Optional directory containing local model artifacts.
+    /// Directory of Hugging Face checkpoints, one per subdirectory, whose name
+    /// is the model id. Every checkpoint in it is trusted.
     #[arg(long, env = "MAGNETAR_MODEL_DIR")]
     pub model_dir: Option<PathBuf>,
+
+    /// Where the checkpoints run. `cuda` needs a build with `--features cuda`.
+    #[arg(long, env = "MAGNETAR_DEVICE", value_enum, default_value_t)]
+    pub device: Device,
+
+    /// JSON file naming kernels to try on one checkpoint while it has no
+    /// request. Off when absent. Needs `--device cuda`.
+    #[arg(
+        long,
+        env = "MAGNETAR_KERNEL_TUNING",
+        value_name = "FILE",
+        requires = "model_dir",
+        value_parser = KernelTuning::read
+    )]
+    pub kernel_tuning: Option<Arc<KernelTuning>>,
 
     /// Optional default model reference to pre-load at startup (e.g. "qwen-test").
     #[arg(long, env = "MAGNETAR_DEFAULT_MODEL")]
@@ -65,6 +85,8 @@ impl Default for ServerConfig {
             port: 11434,
             api_key: None,
             model_dir: None,
+            device: Device::default(),
+            kernel_tuning: None,
             default_model: None,
             cors_origins: None,
             idle_timeout_secs: None,

@@ -53,8 +53,11 @@ pub async fn load_model(
             "field 'model' must not be empty",
         ));
     }
-    let info = manager.load_model(&payload.model)?;
-    Ok(Json(info))
+    // Reading a checkpoint takes seconds and would hold an async worker.
+    tokio::task::spawn_blocking(move || manager.load_model(&payload.model))
+        .await
+        .map_err(|err| ApiError::internal("worker_join_error", err.to_string()))?
+        .map(Json)
 }
 
 pub async fn unload_model(
@@ -67,8 +70,10 @@ pub async fn unload_model(
             "field 'model' must not be empty",
         ));
     }
-    let info = manager.unload_model(&payload.model)?;
-    Ok(Json(info))
+    tokio::task::spawn_blocking(move || manager.unload_model(&payload.model))
+        .await
+        .map_err(|err| ApiError::internal("worker_join_error", err.to_string()))?
+        .map(Json)
 }
 
 pub async fn models_status(State(manager): State<Arc<ModelManager>>) -> Json<ModelsStatusResponse> {

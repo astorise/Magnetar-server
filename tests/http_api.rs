@@ -37,7 +37,9 @@ async fn health_and_system_endpoints_succeed() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let sys = body_to_json(res.into_body()).await;
-    assert!(!sys["providers"].as_array().unwrap().is_empty());
+    let providers = sys["providers"].as_array().unwrap();
+    let ids: Vec<_> = providers.iter().map(|provider| &provider["id"]).collect();
+    assert_eq!(ids, ["native-cpu", "reference-cpu"]);
 
     let res = app
         .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())

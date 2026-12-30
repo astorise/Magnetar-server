@@ -11,7 +11,10 @@ publish = false
 axum = { version = "0.8", features = ["json", "macros"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
-magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "ad951585429856ad41000c7e050b8231cee56922" }
+magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "61348f1be03ad728ecdc10277c9075d0a1a6ea64" }
+magnetar-provider-cpu = { git = "https://github.com/astorise/Magnetar-provider-CPU", rev = "d1f12555ff750ca4f064aaf33b0a379df5ceb06f" }
+magnetar-provider-cuda = { git = "https://github.com/astorise/Magnetar-provider-CUDA", rev = "cd17c3f16e845a2e3ce14f68d7ac9f1d8b376e1d", optional = true }
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
@@ -21,5 +24,38 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 
+[features]
+# Runs checkpoints on an NVIDIA GPU (`--device cuda`). Needs no CUDA files to
+# build: the driver and its compiler are loaded when a GPU is asked for.
+cuda = ["dep:magnetar-provider-cuda"]
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
+ed25519-dalek = "3.0.0"
 http-body-util = "0.1"
+# A Provider that takes delivered kernels without a GPU, and signed kernels.
+magnetar-integration-resident-provider = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+magnetar-kernel-bundle-fixture = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+
+# Magnetar's modules name its crates by path (`../../magnetar-runtime`), as in
+# a Magnetar checkout. Built from their own repositories, they take them here.
+[patch."https://github.com/astorise/Magnetar-loader-HuggingFace"]
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+magnetar-format-safetensors = { git = "https://github.com/astorise/Magnetar-format-safetensors", rev = "593321f951a785c6b89447427648d163ea4a3174" }
+
+[patch."https://github.com/astorise/Magnetar-format-safetensors"]
+magnetar-model = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+
+[patch."https://github.com/astorise/Magnetar-provider-CPU"]
+magnetar-core = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+magnetar-graph = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+magnetar-kernel = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+magnetar-provider-api = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+
+[patch."https://github.com/astorise/Magnetar-provider-CUDA"]
+magnetar-core = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+magnetar-graph = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+magnetar-kernel = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
+magnetar-provider-api = { git = "https://github.com/astorise/Magnetar", rev = "d210df4c74cef7ef25753e78674a88b62f70523b" }
