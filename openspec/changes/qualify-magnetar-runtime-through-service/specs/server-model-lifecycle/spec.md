@@ -14,7 +14,7 @@
 - **THEN** the server SHALL cancel that request's runtime session, return its in-flight accounting to zero, and release its admission permit
 
 ### Requirement: Per-Session Runtime Attribution
-`Magnetar-server` SHALL execute every inference request through its own `magnetar-runtime` session and SHALL attribute each stream and each cancellation to that session. The id that a client gets SHALL be the Runtime's own, or one that `GET /api/system` resolves to it when the Runtime opens the session after the answer has started.
+`Magnetar-server` SHALL execute every inference request through its own `magnetar-runtime` session and SHALL attribute each stream and each cancellation to that session. The id that a client gets SHALL be the Runtime's own, or one that `GET /api/system` resolves to it when the Runtime opens the session later, after the request has waited for its turn; for such a request the Runtime's id is listed in `recent_generations` once its generation has ended. `recent_generations` lists the last 32 generations that the Runtime answered, cancelled ones included. A generation that fails, and a request whose client left before the Runtime opened its session, has no entry; a stream of the latter is still listed in `cancelled_session_ids`.
 
 #### Scenario: Stream carries its session id
 - **WHEN** a client opens a streaming completion
