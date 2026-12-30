@@ -25,7 +25,7 @@ use magnetar_runtime::kernel_preparation::{
     KernelPreparationTarget, PreparedKernelHandle, ProviderKernelPreparationApi,
 };
 use magnetar_runtime::kernel_qualification::DifferentialOutcome;
-use magnetar_runtime::tuning_campaign::CampaignPhase;
+use magnetar_runtime::tuning_campaign::{CampaignPhase, StopReason};
 use magnetar_runtime::tuning_promotion::DeviceTarget;
 use magnetar_runtime::{
     Device, DeviceDescriptor, DeviceId, ProviderError, ProviderExecutionApi, ProviderMetadata,
@@ -356,12 +356,15 @@ fn a_campaign_runs_between_requests_and_ends() {
     }
     let report = checkpoint.model.tuning_campaign_report(&operator);
     let report = report.expect("a campaign");
-    // The timings of this CPU mean nothing, so neither does the decision. A
-    // failure would have ended it with `Ended`.
+    // The timings of this CPU mean nothing, so neither does the decision, nor
+    // the last check of a candidate found faster. A failure would have ended
+    // it with `Ended`.
     assert!(
         matches!(
             report.phase,
-            CampaignPhase::Completed | CampaignPhase::AwaitingOperator { .. }
+            CampaignPhase::Completed
+                | CampaignPhase::AwaitingOperator { .. }
+                | CampaignPhase::Stopped(StopReason::CanaryTailRegression { .. })
         ),
         "{:?}",
         report.phase
