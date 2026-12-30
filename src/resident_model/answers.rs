@@ -156,7 +156,7 @@ impl Checkpoint {
             if answers.going.is_empty() {
                 return;
             }
-            answers.step();
+            magnetar_runtime::span("answer", || answers.step());
         }
     }
 }

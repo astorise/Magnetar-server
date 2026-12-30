@@ -437,7 +437,7 @@ impl Checkpoint {
                 }
             }
         }
-        queue.recv().ok()
+        magnetar_runtime::span("idle", || queue.recv().ok())
     }
 
     fn answer(&mut self, queue: &jobs::Receiver<Job>) {
