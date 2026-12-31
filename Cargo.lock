@@ -1559,7 +1559,7 @@ dependencies = [
 [[package]]
 name = "magnetar-provider-cuda"
 version = "1.0.0"
-source = "git+https://github.com/astorise/Magnetar-provider-CUDA?rev=de259bbc407cbdfecf27c4d498e87197a46232c5#de259bbc407cbdfecf27c4d498e87197a46232c5"
+source = "git+https://github.com/astorise/Magnetar-provider-CUDA?rev=a68443d5c7f54944becdbf1c1e0e04ebfba16edd#a68443d5c7f54944becdbf1c1e0e04ebfba16edd"
 dependencies = [
  "cudarc",
  "magnetar-core",
