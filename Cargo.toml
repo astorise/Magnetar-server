@@ -36,7 +36,7 @@ libc = "0.2"
 ed25519-dalek = "3.0.0"
 http-body-util = "0.1"
 # A Provider that takes delivered kernels without a GPU, and signed kernels.
-magnetar-integration-resident-provider = { git = "https://github.com/astorise/Magnetar", rev = "2f8fbd7533f4eb40e71586b9aacf6a824ffa59ce" }
+magnetar-integration-resident-provider = { git = "https://github.com/astorise/Magnetar", rev = "fda9f8af0632b4564a480f07f22021b8b8b3d444" }
 magnetar-kernel-bundle-fixture = { git = "https://github.com/astorise/Magnetar", rev = "2f8fbd7533f4eb40e71586b9aacf6a824ffa59ce" }
 
 # Magnetar's modules name its crates by path (`../../magnetar-runtime`), as in
