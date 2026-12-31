@@ -66,7 +66,20 @@ pub struct ServerConfig {
         value_parser = parse_positive_usize
     )]
     pub max_concurrent_requests: Option<usize>,
+
+    /// How many requests of one checkpoint advance together, each by a token at
+    /// a time. The others wait.
+    #[arg(
+        long,
+        env = "MAGNETAR_MAX_ACTIVE_SESSIONS",
+        default_value_t = DEFAULT_ACTIVE_SESSIONS,
+        value_parser = parse_positive_usize
+    )]
+    pub max_active_sessions: usize,
 }
+
+/// See [`ServerConfig::max_active_sessions`].
+const DEFAULT_ACTIVE_SESSIONS: usize = 4;
 
 fn parse_positive_usize(raw: &str) -> Result<usize, String> {
     let value: usize = raw
@@ -91,6 +104,27 @@ impl Default for ServerConfig {
             cors_origins: None,
             idle_timeout_secs: None,
             max_concurrent_requests: None,
+            max_active_sessions: DEFAULT_ACTIVE_SESSIONS,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn several_requests_are_answered_at_once_unless_the_operator_says_otherwise() {
+        let sessions = |arguments: &[&str]| {
+            ServerConfig::try_parse_from([&["magnetar-server"], arguments].concat())
+                .map(|config| config.max_active_sessions)
+        };
+        assert_eq!(sessions(&[]).unwrap(), 4);
+        assert_eq!(ServerConfig::default().max_active_sessions, 4);
+        assert_eq!(sessions(&["--max-active-sessions", "1"]).unwrap(), 1);
+        for refused in ["0", "-1", "many"] {
+            let option = format!("--max-active-sessions={refused}");
+            assert!(sessions(&[&option]).is_err(), "{refused}");
         }
     }
 }

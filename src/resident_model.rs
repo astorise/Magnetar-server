@@ -1,9 +1,9 @@
 //! A checkpoint loaded from the model directory and kept between requests.
 //!
 //! The Runtime's loaded model stays on the thread that made it, so each model
-//! has its own: it loads the checkpoint, answers the requests one at a time in
-//! their order of arrival, and unloads. It may compare kernels meanwhile, when
-//! no request waits (see [`crate::kernel_tuning`]).
+//! has its own: it loads the checkpoint, answers its requests, as many together
+//! as `--max-active-sessions` says, and unloads. It may compare kernels
+//! meanwhile, when it has no request (see [`crate::kernel_tuning`]).
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -20,12 +20,13 @@ use magnetar_runtime::model::ModelTrustStore;
 use magnetar_runtime::production_model_ingestion::{
     ProductionModelArtifactIngestor, ProductionModelSource,
 };
+use magnetar_runtime::serving_loop::{QosProfile, ServingPolicy};
 use magnetar_runtime::tokenizer::{SpecialTokenKind, Tokenizer};
 use magnetar_runtime::{
-    ChatTemplateFormatter, ComponentDigest, ComponentTrustStore, EosPolicy, FinishReason,
-    GenerationParameters, GenerationStreamEvent, ModelArtifactSource, ProductionGenerationRequest,
-    ProductionLoadOptions, ProductionLoadedModel, PromptInput, Provider, StopConditions, TokenId,
-    production_model_fixture, register_inference_component_artifact,
+    ComponentDigest, ComponentTrustStore, GenerationParameters, ModelArtifactSource,
+    ProductionGenerationRequest, ProductionLoadOptions, ProductionLoadedModel, PromptInput,
+    Provider, StopConditions, TokenId, production_model_fixture,
+    register_inference_component_artifact,
 };
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -33,6 +34,10 @@ use tokio::sync::mpsc;
 use crate::error::ApiError;
 use crate::kernel_tuning::{IdleTuning, KernelTuning};
 use crate::model_manager::{Claim, QWEN_COMPONENT_BYTES, QWEN_COMPONENT_MANIFEST_BYTES};
+
+mod answers;
+
+use answers::serving_policy;
 
 /// New tokens a request gets when it sets no `max_tokens`.
 const DEFAULT_MAX_TOKENS: usize = 512;
@@ -67,6 +72,7 @@ pub type StreamReceiver = mpsc::UnboundedReceiver<Result<StreamItem, ApiError>>;
 
 struct Job {
     request: CheckpointRequest,
+    profile: QosProfile,
     events: StreamSender,
     claim: Claim,
 }
@@ -94,18 +100,21 @@ pub fn model_failed() -> ApiError {
 
 impl ResidentModel {
     /// Loads the checkpoint in `directory` on `provider`, which the model's
-    /// thread opens. Blocks until it is loaded.
+    /// thread opens, to answer `sessions` requests together. Blocks until it is
+    /// loaded.
     pub fn load(
         directory: PathBuf,
         provider: impl FnOnce() -> Result<Arc<dyn Provider>, ApiError> + Send + 'static,
         tuning: Option<Arc<KernelTuning>>,
+        sessions: usize,
     ) -> Result<Self, ApiError> {
         let (jobs, queue) = jobs::channel();
         let (ready, loaded) = jobs::channel();
         let thread = std::thread::Builder::new()
             .name("magnetar-model".into())
             .spawn(move || {
-                let checkpoint = match Checkpoint::load(&directory, provider, tuning.as_deref()) {
+                let tuning = tuning.as_deref();
+                let checkpoint = match Checkpoint::load(&directory, provider, tuning, sessions) {
                     Ok(checkpoint) => checkpoint,
                     Err(err) => {
                         let _ = ready.send(Err(err));
@@ -149,17 +158,20 @@ impl ModelHandle {
         self.has_chat_template
     }
 
-    /// Queues a request. The generation stops at the next token once the
-    /// returned receiver is dropped. `claim` is released when it ends.
+    /// Queues a request, whose `profile` says how soon its turn comes. The
+    /// generation stops at the next token once the returned receiver is
+    /// dropped. `claim` is released when it ends.
     pub fn submit(
         &self,
         request: CheckpointRequest,
+        profile: QosProfile,
         claim: Claim,
     ) -> Result<StreamReceiver, ApiError> {
         let (events, received) = mpsc::unbounded_channel();
         self.jobs
             .send(Job {
                 request,
+                profile,
                 events,
                 claim,
             })
@@ -204,6 +216,7 @@ struct Checkpoint {
     chat_template: Option<HuggingFaceChatTemplateFormatter>,
     /// The Runtime stops at the end tokens of the request, not of the model.
     end_tokens: Vec<TokenId>,
+    policy: ServingPolicy,
     /// Until it ends.
     tuning: Option<IdleTuning>,
 }
@@ -216,6 +229,7 @@ impl Checkpoint {
         directory: &Path,
         provider: impl FnOnce() -> Result<Arc<dyn Provider>, ApiError>,
         tuning: Option<&KernelTuning>,
+        sessions: usize,
     ) -> Result<Self, ApiError> {
         let source = ProductionModelSource::authorized_local_bundle(
             ModelArtifactSource::LocalPath(directory.to_path_buf()),
@@ -317,7 +331,7 @@ impl Checkpoint {
                 .map_err(ApiError::from_conformance_error)?;
         let provider = provider()?;
         let allowed = tuning.map(|tuning| tuning.allow(provider.as_ref()).map(|()| tuning));
-        let model = ProductionLoadedModel::load_with_options(
+        let mut model = ProductionLoadedModel::load_with_options(
             fixture,
             ingested.payload_source.as_ref(),
             trust,
@@ -326,13 +340,14 @@ impl Checkpoint {
             ProductionLoadOptions::default(),
         )
         .map_err(ApiError::from_inference_error)?;
+        check_that_it_runs(&mut model)?;
         let mut checkpoint = Self {
+            policy: serving_policy(&mut model, sessions)?,
             model,
             chat_template,
             end_tokens,
             tuning: None,
         };
-        checkpoint.check_that_it_runs()?;
         // The model serves without the operator's kernels too.
         checkpoint.tuning = allowed.and_then(|allowed| {
             allowed
@@ -343,33 +358,6 @@ impl Checkpoint {
                 .ok()
         });
         Ok(checkpoint)
-    }
-
-    /// Generates one token: a configuration the Component or the weights do
-    /// not fit loads, and fails only then.
-    fn check_that_it_runs(&mut self) -> Result<(), ApiError> {
-        self.model
-            .generate_streaming(
-                ProductionGenerationRequest {
-                    prompt: PromptInput::TokenIds(vec![0]),
-                    parameters: GenerationParameters::default(),
-                    stop_conditions: StopConditions::default(),
-                    max_new_tokens: Some(1),
-                    max_generation_millis: None,
-                },
-                None,
-                &mut |_| ControlFlow::Continue(()),
-            )
-            .map(drop)
-            .map_err(|error| {
-                let message = format!("the checkpoint loads but does not run: {error}");
-                let error = ApiError::from_inference_error(error);
-                if error.status == StatusCode::INTERNAL_SERVER_ERROR {
-                    ApiError::bad_request("artifact-invalid", message)
-                } else {
-                    error
-                }
-            })
     }
 
     /// Answers the queued requests until every [`ModelHandle`] is gone.
@@ -399,108 +387,37 @@ impl Checkpoint {
     }
 
     fn answer(&mut self, queue: &jobs::Receiver<Job>) {
-        while let Some(Job {
-            request,
-            events,
-            claim,
-        }) = self.next(queue)
-        {
-            let result = self.generate(request, &events, &claim);
-            // Before the last event: a client that has it may unload the model.
-            drop(claim);
-            if let Some(finished) = result.transpose() {
-                let _ = events.send(finished.map(StreamItem::Finished));
-            }
+        while let Some(job) = self.next(queue) {
+            self.answer_together(job, queue);
         }
     }
+}
 
-    /// Generates, sending each piece of text as it is produced. `Ok(None)`
-    /// when the client left.
-    fn generate(
-        &mut self,
-        request: CheckpointRequest,
-        events: &StreamSender,
-        claim: &Claim,
-    ) -> Result<Option<Finished>, ApiError> {
-        // The wait in the queue can be long.
-        if events.is_closed() {
-            return Ok(None);
-        }
-        let emit = &mut |text| {
-            let _ = events.send(Ok(StreamItem::Text(text)));
-        };
-        let mut filter = StopFilter::new(request.stop);
-        let mut left = false;
-        let mut stopped = false;
-        let outcome = self
-            .model
-            .generate_streaming(
-                ProductionGenerationRequest {
-                    prompt: request.prompt,
-                    parameters: request.parameters,
-                    stop_conditions: StopConditions {
-                        eos: EosPolicy {
-                            eos_token_ids: self.end_tokens.clone(),
-                            ..EosPolicy::default()
-                        },
-                        ..StopConditions::default()
-                    },
-                    max_new_tokens: Some(request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
-                    max_generation_millis: None,
-                },
-                self.chat_template
-                    .as_ref()
-                    .map(|template| template as &dyn ChatTemplateFormatter),
-                &mut |event| {
-                    // The last event has the text that no token completed. It
-                    // comes after a break too.
-                    let (GenerationStreamEvent::Token { text_delta, .. }
-                    | GenerationStreamEvent::Finished { text_delta, .. }) = event;
-                    left |= events.is_closed();
-                    if left || stopped {
-                        return ControlFlow::Break(());
-                    }
-                    if let Some(text) = text_delta {
-                        stopped = filter.push(&text, emit);
-                    }
-                    if stopped {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    }
-                },
-            )
-            .map_err(ApiError::from_inference_error)?;
-        if let Some(session) = &outcome.result.session {
-            claim.answered_in(session, left);
-        }
-        if left {
-            return Ok(None);
-        }
-        if !stopped {
-            filter.finish(emit);
-        }
-        let usage = outcome.result.output.usage;
-        let reason = match outcome.result.output.finish_reason {
-            _ if stopped => "stop",
-            FinishReason::EosToken | FinishReason::StopToken | FinishReason::StopSequence => "stop",
-            FinishReason::MaxNewTokens
-            | FinishReason::MaxTotalTokens
-            | FinishReason::LengthLimit
-            | FinishReason::MemoryLimit => "length",
-            other => {
-                return Err(ApiError::internal(
-                    "generation-failed",
-                    format!("the generation ended with {other:?}"),
-                ));
+/// Generates one token: a configuration the Component or the weights do
+/// not fit loads, and fails only then.
+fn check_that_it_runs(model: &mut ProductionLoadedModel) -> Result<(), ApiError> {
+    model
+        .generate_streaming(
+            ProductionGenerationRequest {
+                prompt: PromptInput::TokenIds(vec![0]),
+                parameters: GenerationParameters::default(),
+                stop_conditions: StopConditions::default(),
+                max_new_tokens: Some(1),
+                max_generation_millis: None,
+            },
+            None,
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .map(drop)
+        .map_err(|error| {
+            let message = format!("the checkpoint loads but does not run: {error}");
+            let error = ApiError::from_inference_error(error);
+            if error.status == StatusCode::INTERNAL_SERVER_ERROR {
+                ApiError::bad_request("artifact-invalid", message)
+            } else {
+                error
             }
-        };
-        Ok(Some(Finished {
-            reason,
-            prompt_tokens: usage.prompt_tokens,
-            completion_tokens: usage.generated_tokens,
-        }))
-    }
+        })
 }
 
 /// Gives the system back what an unloaded model used. glibc keeps most of it

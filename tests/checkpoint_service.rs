@@ -48,9 +48,15 @@ impl ModelDir {
     }
 
     fn app(&self) -> Router {
+        self.app_answering(1)
+    }
+
+    /// A server that advances `sessions` requests of a checkpoint together.
+    fn app_answering(&self, sessions: usize) -> Router {
         build_router(ModelManager::new(ServerConfig {
             model_dir: Some(self.0.clone()),
             device: device(),
+            max_active_sessions: sessions,
             ..ServerConfig::default()
         }))
     }
@@ -326,6 +332,92 @@ async fn a_client_that_leaves_stops_its_generation() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// A request that waits for its turn is given up with its client.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_leaves_before_its_turn_is_forgotten() {
+    let dir = ModelDir::new("leaves-early");
+    let app = dir.app();
+    let endless = json!({"max_tokens": 1_000_000});
+    let (mut running, _) = stream(&app, endless.clone()).await;
+    running.frame().await.expect("a first event").unwrap();
+    let (waiting, session_id) = stream(&app, endless).await;
+    let active = |count: u64| move |system: &Value| system["active_requests"] == count;
+    wait_for_system(&app, active(2), "both requests").await;
+    drop(waiting);
+    let gone = json!([session_id]);
+    wait_for_system(
+        &app,
+        |system| active(1)(system) && system["cancelled_session_ids"] == gone,
+        "the waiting one to go",
+    )
+    .await;
+    running.frame().await.expect("the other goes on").unwrap();
+    drop(running);
+    let system = wait_for_system(&app, active(0), "the other to stop").await;
+    let answered = system["recent_generations"].as_array().unwrap().len();
+    assert_eq!(answered, 1, "no session for the one that never ran");
+}
+
+/// With several requests answered together, one that comes during a long answer
+/// gets the answer it gets alone, before the long one ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_answered_beside_a_long_one() {
+    let dir = ModelDir::new("beside");
+    let app = dir.app_answering(2);
+    let (_, whole) = chat(&app, json!({"max_tokens": 12})).await;
+    let middle = text_of(&whole).len() / 2;
+    let stop = &text_of(&whole)[middle..middle + 3];
+    let requests = [
+        json!({"max_tokens": 12}),
+        json!({"max_tokens": 12, "stop": stop}),
+        json!({"max_tokens": 12, "temperature": 1.5, "seed": 7}),
+        json!({"max_tokens": 8, "regex": "[a-d]"}),
+        json!({"max_tokens": 0}),
+    ];
+    let mut alone = Vec::new();
+    for options in &requests {
+        alone.push(chat(&app, options.clone()).await);
+    }
+
+    let (mut long, _) = stream(&app, json!({"max_tokens": 1_000_000})).await;
+    long.frame().await.expect("a first event").unwrap();
+    for (options, (status, alone)) in requests.iter().zip(&alone) {
+        let (beside_status, beside) = chat(&app, options.clone()).await;
+        assert_eq!(beside_status, *status, "{options}: {beside}");
+        for field in ["message", "finish_reason"] {
+            let of = |answer: &Value| answer["choices"][0][field].clone();
+            assert_eq!(of(&beside), of(alone), "{options}");
+        }
+        assert_eq!(beside["usage"], alone["usage"], "{options}");
+        let system = get(&app, "/api/system").await;
+        assert_eq!(system["active_requests"], 1, "the long one goes on");
+    }
+    long.frame().await.expect("the long one goes on").unwrap();
+    drop(long);
+}
+
+/// A prompt cut into pieces, for the requests beside it, gets the same answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_prompt_gets_the_same_answer_in_pieces() {
+    let dir = ModelDir::new("pieces");
+    let path = dir.checkpoint().join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    tokenizer["pre_tokenizer"] = json!({"type": "WhitespaceSplit"});
+    fs::write(path, tokenizer.to_string()).unwrap();
+    let prompt = ["hi a wo b c ld d"; 100].join(" ");
+    let messages = json!([{"role": "user", "content": prompt}]);
+    let mut answers = Vec::new();
+    for sessions in [1, 2] {
+        let app = dir.app_answering(sessions);
+        let options = json!({"messages": messages, "max_tokens": 12});
+        let (status, answer) = chat(&app, options).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["usage"]["prompt_tokens"], 700);
+        answers.push(text_of(&answer).to_string());
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
 /// One chat request, and what it means for the Runtime API.
 struct Case {
     prompt: &'static str,
@@ -368,6 +460,16 @@ fn cases(prompts: &[&'static str], max_tokens: usize) -> Vec<Case> {
 /// in place of the tiny one.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_requests_keep_their_answers_and_their_sessions() {
+    keep_their_answers_and_their_sessions(1).await;
+}
+
+/// The same when three of them are answered together.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_answered_together_keep_their_answers_and_their_sessions() {
+    keep_their_answers_and_their_sessions(3).await;
+}
+
+async fn keep_their_answers_and_their_sessions(together: usize) {
     let (_tiny, checkpoint, long, cases) = match std::env::var_os("MAGNETAR_TEST_CHECKPOINT") {
         Some(checkpoint) => {
             let prompts = [
@@ -409,6 +511,7 @@ async fn concurrent_requests_keep_their_answers_and_their_sessions() {
         model_dir: Some(checkpoint.parent().unwrap().into()),
         device: device(),
         max_concurrent_requests: Some(all),
+        max_active_sessions: together,
         ..ServerConfig::default()
     }));
     let model = checkpoint.file_name().unwrap().to_str().unwrap();
@@ -427,6 +530,7 @@ async fn concurrent_requests_keep_their_answers_and_their_sessions() {
     let endless = json!({"max_tokens": long, "stream": true});
     let (left, mut body) = ask(cases[0].prompt, &endless).await;
     body.frame().await.expect("a first event").unwrap();
+    let mut endless = Some(body);
     let waiting: Vec<_> = cases
         .iter()
         .map(|case| {
@@ -448,21 +552,27 @@ async fn concurrent_requests_keep_their_answers_and_their_sessions() {
             })
         })
         .collect();
-    wait_for_system(&app, |system| system["active_requests"] == all, "them all").await;
-    let (status, refused) = chat(&app, json!({"model": model})).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
-    drop(body);
+    // One at a time, all wait behind the endless one until its client leaves.
+    // Together, it goes on until they are all answered: they run beside it.
+    if together == 1 {
+        wait_for_system(&app, |system| system["active_requests"] == all, "them all").await;
+        let (status, refused) = chat(&app, json!({"model": model})).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+        endless = None;
+    }
     let mut sessions = vec![left.clone()];
     for (answer, alone) in waiting.into_iter().zip(alone) {
         let (session, text) = answer.await.unwrap();
         assert_eq!(text, alone);
         sessions.push(session);
     }
+    drop(endless);
 
     // The cancellation is recorded by a task of its own, after the client left.
+    let gone = json!([left]);
     let system = wait_for_system(
         &app,
-        |system| system["cancelled_session_ids"] == json!([left]),
+        |system| system["active_requests"] == 0 && system["cancelled_session_ids"] == gone,
         "the cancellation of the client that left",
     )
     .await;
@@ -582,6 +692,11 @@ async fn sampling_and_stop_options_are_followed() {
         "{greedy:?} stopped at {stop:?}"
     );
     assert_eq!(stopped["choices"][0]["finish_reason"], "stop");
+    let computed = stopped["usage"]["completion_tokens"].as_u64();
+    assert!(
+        computed.is_some_and(|tokens| tokens < 12),
+        "it goes on after the stop: {computed:?}"
+    );
 
     for (options, code) in [
         (json!({"max_tokens": 0}), "invalid_max_tokens"),

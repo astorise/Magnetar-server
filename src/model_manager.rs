@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use magnetar_runtime::output_constraints::{self, OutputConstraint};
+use magnetar_runtime::serving_loop::QosProfile;
 use magnetar_runtime::{
     ChatMessage, FirstNativeChatSession, GenerationParameters, InferenceSessionId, ModelRef,
     PromptInput, Provider, register_qwen_component_artifact,
@@ -472,7 +473,12 @@ impl ModelManager {
                 let device = self.config.device;
                 let tuning = self.config.kernel_tuning.clone();
                 let tuning = tuning.filter(|tuning| tuning.model() == model_ref.as_str());
-                let checkpoint = ResidentModel::load(directory, move || device.provider(), tuning)?;
+                let checkpoint = ResidentModel::load(
+                    directory,
+                    move || device.provider(),
+                    tuning,
+                    self.config.max_active_sessions,
+                )?;
                 tracing::info!(model = %model_ref, seconds = started.elapsed().as_secs_f32(), "checkpoint loaded");
                 Some(checkpoint)
             }
@@ -705,7 +711,7 @@ impl ModelManager {
         };
         let request = request.for_checkpoint(&checkpoint, parameters)?;
         let session_id = claim.session_id.clone();
-        let mut events = checkpoint.submit(request, claim)?;
+        let mut events = checkpoint.submit(request, QosProfile::Batch, claim)?;
         let mut text = String::new();
         while let Some(event) = events.recv().await {
             match event? {
@@ -742,7 +748,7 @@ impl ModelManager {
         if let Some(checkpoint) = checkpoint {
             let request = request.for_checkpoint(&checkpoint, parameters)?;
             let session_id = claim.session_id.clone();
-            let rx = checkpoint.submit(request, claim)?;
+            let rx = checkpoint.submit(request, QosProfile::Interactive, claim)?;
             tracing::info!(%session_id, model = %model_key, "streaming generation queued");
             tokio::spawn({
                 let session_id = session_id.clone();
