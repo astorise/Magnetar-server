@@ -14,7 +14,7 @@ futures-util = "0.3"
 magnetar-loader-huggingface = { git = "https://github.com/astorise/Magnetar-loader-HuggingFace", rev = "988ed29bb16088d5911b7d1061b172cfcf29d348" }
 magnetar-provider-cpu = { git = "https://github.com/astorise/Magnetar-provider-CPU", rev = "094deb37cc36eb8d6d414b642d74af7642072097" }
 magnetar-provider-cuda = { git = "https://github.com/astorise/Magnetar-provider-CUDA", rev = "7b4a7065f5e46a15918cfa7bc20c32469016f10c", optional = true }
-magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "2f8fbd7533f4eb40e71586b9aacf6a824ffa59ce" }
+magnetar-runtime = { git = "https://github.com/astorise/Magnetar", rev = "fda9f8af0632b4564a480f07f22021b8b8b3d444" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
